@@ -83,6 +83,8 @@ q5 and q4 (default KV), the same three ~150k prompts at each limit, 5070 Ti at 2
 
 300 W against 220 W: prompt +12 to +13%, decode about +2%.
 
+**The decode difference is uncertain.** Each power limit ran as its own block, not interleaved. Warm-up or other changes over time can cause a difference of 1-2%. All six matched runs were a little faster at the higher limit, but this does not rule that out. The prompt gain is better supported: it is larger, and between 250 and 300 W the 3080 clock rose with it.
+
 3080 telemetry, about one sample per 0.9 s (220 W was not sampled this way):
 
 | | 250 W prefill | 300 W prefill | 250 W decode | 300 W decode |
@@ -125,6 +127,16 @@ Tested with ~150k tokens:
 - Image max is not a strict limit: rounding can go slightly over it.
 - Small print in large images is often read wrong, also at 2048.
 - Quality: the benchmark could not tell the quants or KV types apart. This does not show that they are equal.
+
+## Findings from older tests
+
+From 2026-09-24: 10 GB 3080, q3 profiles, older llama.cpp builds. **Not retested on the current setup** unless noted.
+
+- **Draft placement:** `--spec-draft-device` (`-devd`) did not move the MTP draft that is inside the model file. In the current source, the draft device list still applies only to a separate draft model, and the draft KV type (`-ctkd` / `-ctvd`) applies in both cases (code read only, 2026-11-29). `-ot` can move the weights of the draft block.
+- **Draft depth:** keep 2. At depth 7, prose decode was 34% slower than at depth 2, because the draft steps run one after another. This was a single probe run. Depth 3 and 4 were not measured there or in the current benchmarks.
+- **Separate draft model:** it may allow the whole draft to be put on one GPU. This was only an idea. Not tested.
+- **Benchmark traps:** a repeated prompt with the prompt cache on is loaded, not computed, so its speed is not a real prompt speed. Always state the cache state. Test order and GPU warm-up can look like a real effect: interleave the setups and repeat them. (The current long-prompt benchmarks ran with prompt cache reuse off and shuffled the setup order in each round. The power comparison did not interleave.)
+- **If free VRAM is unexpectedly low:** look for other GPU users. In September, Norton `model_host.exe` held about 450 MiB on the 3080. On 2026-11-29 the idle 3080 showed about 11 MiB used.
 
 ## Rules
 
