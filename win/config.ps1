@@ -3,7 +3,7 @@
 
   Dot-sourced by serve.ps1, start.ps1, stop.ps1, check.ps1 and install-windows.ps1.
   This is the Windows twin of ../config.sh; the quant/tier table mirrors ../serve.sh so
-  "Q=q3 TIER=max" means the same thing on both sides.
+  "Q=q5 TIER=max" means the same thing on both sides.
 
   WHY A SEPARATE TREE: the WSL server reads models from ext4 (~/.models) and cannot see
   them any other way; the native server needs them on NTFS. /mnt/* is 9P at ~127 MB/s, so
@@ -36,9 +36,9 @@ $script:MSCacheDir    = Join-Path $script:MSRoot 'cache'   # serve.ps1 appends a
 $script:MSCacheMaxMiB = 65536   # 64 GiB per identity dir; ~13 GiB entries means ~4-5 of them
 
 # ---- checkpoint budget ---------------------------------------------------
-# An entry is state + checkpoints, and on this profile a checkpoint is ~150-240 MiB for short spans
-# and ~1.1 GiB at 196,608 context, so the checkpoint knobs - not prompt length - dominate both disk
-# and the synchronous write. Measured on the live q3 server with real pi sessions:
+# An entry is state + checkpoints, and a checkpoint is ~150-240 MiB for short spans and ~1.1 GiB at
+# 196,608 context, so the checkpoint knobs - not prompt length - dominate both disk and the synchronous
+# write. Measured on a live server with real pi sessions (before the q5 profile):
 #   upstream defaults 32 / 8192 : entries 9.5 and 15.9 GiB, worst update stall 49.9 s, 31.6 GiB total
 #   9 / 20480                  : entries 6.2 and 7.9  GiB, worst update stall 19.4 s, 14.2 GiB total
 #   12 / 16384 (current)       : denser coverage than the above at modest size cost; not yet tabulated
@@ -66,6 +66,7 @@ $script:MSCms   = 16384    # --checkpoint-min-step / -cms (llama.cpp default: 81
 # Source: https://github.com/nazerim/llama.cpp-disk-cache branch disk-cache-patch (PR 28092 applied
 # on 911f6cd, unmodified). Recipe and measurements in win/README.md and that repo's FORK.md.
 $script:MSExePatched = Join-Path $script:MSRoot 'llama-cuda28092\llama-server.exe'
+$script:MSExe32303 = Join-Path $script:MSRoot 'llama-cuda32303\llama-server.exe'
 
 # Build this whole track is pinned to. Same commit as the WSL tarball (verified: both
 # report build 11034 / commit dc85f89c7), so every flag and sampler default matches.
@@ -81,97 +82,22 @@ $script:MSAssets = @(
 )
 
 # ---- profiles -------------------------------------------------------------
-# A PROFILE is a bootable configuration: which GGUF, what context, what prompt batch, the ceiling
-# that combination was actually measured at, and the alias it advertises. It is not a size knob -
-# that is Tier, below. The server's real surface is exactly three names: q3, q4s, q4 (q3l was
-# retired 2026-09-26 — see the profile table: at 229,376 the smaller batch bought no extra room).
-#   OvTensor  -ot <pattern>=<device>. Device buffer types on this build are CPU/CUDA0/CUDA1, so a
-#             single layer CAN be pinned this way. (--spec-draft-device/-devd cannot: it is only
-#             applied to a separate draft model, never to an in-file MTP head.)
-#   KvDraft   -ctkd/-ctvd <type> for the MTP draft context's KV. Left unset, llama.cpp gives the
-#             draft f16 while the target gets $Kv - the draft then costs ~4 KiB/token on the 3080.
-#   Split     -ts. READ THIS BEFORE TUNING IT: with -sm layer, --tensor-split is a LAYER-COUNT
-#             fraction, not a GB or byte fraction (src/llama-model.cpp: device(il) =
-#             upper_bound(normalize(ts), il/(n_layer+1))). This model has 65 blocks (0..64, the last
-#             being the in-file MTP head) so the denominator is 66 and "47,19" puts exactly 47 units
-#             on CUDA0: blocks 0..46, the MTP block by OvTensor, and the output tensor counted as
-#             unit 65. Decimal forms are just the same count dressed up - '17.4,7.7' normalises to
-#             0.6932 which is 45.75 of 66, i.e. it was booting 46/20 all along.
-# Pin and draft-KV are profile fields too, for the same reason the batch is: they were decided by
-# a measurement at a specific ceiling, and a profile that owns a ceiling must own what bought it.
-#   OvTensor  -ot <pattern>=<device>. Device buffer types on this build are CPU/CUDA0/CUDA1, so a
-#             single layer CAN be pinned this way. (--spec-draft-device/-devd cannot: it is only
-#             applied to a separate draft model, never to an in-file MTP head.)
-#   KvDraft   -ctkd/-ctvd <type> for the MTP draft context's KV. Left unset, llama.cpp gives the
-#             draft f16 while the target gets $Kv - the draft then costs ~4 KiB/token on the 3080.
-# CEIL/SPLIT are CARRIED OVER FROM WSL MEASUREMENTS unless marked native. Free VRAM read natively
-# (15,037 + 9,095 MiB idle) is within ~200 MiB of the WSL reading, so they land close.
+# A PROFILE is a bootable configuration: GGUF, context ceiling, prompt batch, KV types, device pins,
+# image limits and the alias it advertises. Tier (small|medium|large|max) only picks a smaller window
+# inside a profile. Measurements live in win/README.md.
+#   OvTensor  -ot <pattern>=<device>; device is CPU, CUDA0 or CUDA1.
+#   Split     -ts, a LAYER-COUNT fraction under -sm layer (66 units on this model).
+#   KvDraft   -ctkd/-ctvd type for the MTP draft context.
+#   Mm        mmproj device: cpu, 3080 (CUDA1) or cuda0.
+#   CacheRam  --cache-ram MiB, the RAM prompt cache.
 $script:MSProfiles = [ordered]@{
-    # Ceil = largest context still leaving >=~400 MiB on the constrained card, AT THE BATCH AND
-    # PIN IN THE SAME ROW. Those are part of the measurement, not preferences.
-    #
-    # q3 IS THE PRODUCTION CONFIG AND THE DEFAULT BOOT (serve.ps1 $Q = 'q3') since 2026-09-26.
-    # Ceiling raised 196,608 -> 229,376 at split 47,19, certified by an eight-size ladder in 4,096
-    # steps (every size booted, nothing failed) plus a worst-case load sample at the top size.
-    # Free MiB after boot, 3080 / 5070 Ti:
-    #   196,608 915/1,375   208,896 659/1,021   212,992 575/911   217,088 487/801
-    #   221,184 403/689     225,280 319/579     229,376 235/469
-    # Slope is linear at -84 MiB (3080) and -111 MiB (5070 Ti) per 4,096 tokens, so the wall is
-    # ~237,568 on the 3080 - and past 229,376 that wall is the DESKTOP, not the config: a boot of
-    # 241,664 succeeded earlier only because the display card happened to be ~300 MiB lighter.
-    # Certified top size under a novel 24,860-token cold prefill: worst 203 / 469, pp 1,178.90 tok/s,
-    # decode 51.39 tok/s. 203 clears the 240 abort line, not the 400 line; -Tier large (163,840) and
-    # -Ctx are the escape hatch on a heavy-desktop day.
-    # History: split moved 17.4,7.7 -> 47,19 on 2026-09-26 (one GDN block, -170 MiB on the 3080) and
-    # this row measured worst-case 1,057-1,077 MiB at 196,608 / 1024/128 on 2026-09-24, cold pp
-    # 1,105 tok/s; that night's 1,024/256 run at the same context measured 187-199 MiB (UNSAFE).
-    q3  = @{ File = 'Qwen3.8-27B-UD-Q3_K_XL.gguf'; Ceil = 229376; Split = '47,19'; Alias = 'qwen3.8-27b';    Batch = 1024; Ubatch = 128; OvTensor = 'blk.64.*=CUDA0'; KvDraft = 'q8_0' }
-    # q3l WAS RETIRED on 2026-09-26. It existed because 225,280 was believed to need the smaller
-    # prompt batch. Measured at the SAME 229,376 on the 47,19 split, q3 at 1024/128 and q3l at
-    # 512/128 leave the same margin - worst-case 203 MiB on the 3080, 465-469 on the display card -
-    # so the batch was not what bought the room; ubatch was. Dropping ubatch 256 -> 128 is worth
-    # about 130 MiB; dropping b 1024 -> 512 is worth about nothing. q3 is therefore the single q3
-    # row: same GGUF, same ceiling, faster prompt processing, and one fewer identity to certify.
-    # NOT proven on pp: those two readings used different prompt lengths (24,860 vs 18,867 tokens),
-    # so q3's ~4% edge is a reading, not a rule, until an A/B at one ctx with one prompt is run
-    # (two boots). q3l's own certifications are kept below as dated evidence of what was measured.
-    # `start.cmd -P q3l` now fails loudly with the valid profile list instead of booting nothing.
-    #   NATIVE-MEASURED 2026-09-19 at 517 MiB worst-case, pp 1,020-1,032, decode 49.0-49.4, MTP len
-    #   2.19; 212,992 at the default batch measured 275 MiB = MARGINAL, which is why 512/128 rode
-    #   along on that row. RE-MEASURED 2026-09-24 with pin + q8_0: 463/462 MiB both cards, 13 boots,
-    #   no driver events; decode 50.1 prose / 52.7 json, MTP len 2.33, 7.46 ms/draft. Without the
-    #   pin that row was UNSAFE (67-85 MiB) and with the pin but f16 draft KV it OOMed in
-    #   sched_reserve - the pair is what made 225,280 bootable, not either half. Then 2026-09-26 at
-    #   47,19: 225,280 worst 305/331, 229,376 worst 203/476, 233,472 worst 115/366.
-    # RE-CERTIFIED 2026-09-26. Both rows used to say 17,8 with no pin and no draft-KV type; measured
-    # today, that combination boots but sits in the band where this box has reset the driver: q4s at
-    # its old 155,648 came up with **33 MiB** worst-case on the 3080. Adding the pair (pin the MTP
-    # block to CUDA0 + quantise the draft KV) is worth ~846 MiB there, which is the whole story of
-    # this section - see ../HANDOFF-2026-09-26.md section 4.
-    #   q4s as-shipped 17,8 @155,648  -> worst 33 / 1,500   (pp 1,274, decode 44.2)
-    #   q4s 47,19 + pair  @155,648    -> worst 879 / 1,005  (pp 1,139, decode 46.9)
-    # The split is per-file, not per-box: q4s (14.30 GiB) wants MORE on CUDA0 (47,19) while Q4_K_XL
-    # (16.35 GiB) runs the display card dry first and wants one unit back (45,21).
-    # Batch deliberately left at 1024/256 so these rows stay comparable with the 2026-09-19 figures;
-    # ubatch 256 -> 128 is worth ~130 MiB per card and is an open A/B.
-    # Batch moved to 1024/128 on 2026-09-26 (clean A/B, same ctx, same prompt, both cold): halving
-    # ubatch is worth ~110-120 MiB per card. Spent on context, not banked:
-    #   q4s 172,032 @128 worst 640 -> 176,128 worst 525 -> 180,224 worst 421  (all >=400, SAFE)
-    #   184,320 predicts ~343/424 = MARGINAL, so 180,224 is the largest size satisfying the 400 rule.
-    q4s = @{ File = 'Qwen3.8-27B-UD-Q4_K_S.gguf';  Ceil = 180224; Split = '47,19';    Alias = 'qwen3.8-27b-4s'; Batch = 1024; Ubatch = 128; OvTensor = 'blk.64.*=CUDA0'; KvDraft = 'q8_0' }
-    #   ladder @47,19+pair (post-boot free, display/3080): 163,840 783/731 - 172,032 559/555
-    #   (worst under load **531**, SAFE) - 180,224 337/383 (worst **333**, MARGINAL) - 184,320
-    #   289/293 - 188,416 289/207. So 172,032 is the largest size that satisfies the >=400 rule
-    #   above with a load sample to prove it; 180,224 is available if the 240 line is the one you
-    #   want to live on.
-    #   q4 ladder @45,21+pair (post-boot): 126,976 849/537 - 131,072 739/451 - 135,168 627/361
-    #   (MARGINAL on the 3080) - decode 38.4-39.1 throughout. 131,072 written here; 139,264 is
-    #   predicted ~250 on the 3080 and was deliberately NOT tested.
-    #   q4 at 1024/128: 135,168 worst **429 SAFE** (written); 139,264 worst **345 MARGINAL** — above
-    #   the 240 abort line, below the 400 rule, so it is available as `-Ctx 139264` but not a ceiling.
-    #   46,20 instead of 45,21 is a wash at these sizes (min margin 486 vs 461), so this row keeps
-    #   45,21; the thing that matters for q4 is NOT copying q3's 47,19 (that reads ~266 on CUDA0).
-    q4  = @{ File = 'Qwen3.8-27B-UD-Q4_K_XL.gguf'; Ceil = 135168; Split = '45,21';    Alias = 'qwen3.8-27b-4xl'; Batch = 1024; Ubatch = 128; OvTensor = 'blk.64.*=CUDA0'; KvDraft = 'q8_0' }
+    # q5 is the default profile.
+    q5 = @{ File = 'Qwen3.8-27B-UD-Q5_K_M.gguf'; Ceil = 262144; Split = '31,35'; Alias = 'qwen3.8-27b'
+            Kv = 'q8_0'; KvV = 'q8_0'; KvDraft = 'q8_0'; OvTensor = 'blk.64.*=CUDA1,blk.32.*=CUDA0'; Mm = '3080'
+            Batch = 8192; Ubatch = 256; ImageMin = 1024; ImageMax = 2048; MtmdBatch = 1024; CacheRam = 32768 }
+    q4 = @{ File = 'Qwen3.8-27B-UD-Q4_K_XL.gguf'; Ceil = 262144; Split = '32,34'; Alias = 'qwen3.8-27b'
+            Kv = 'q8_0'; KvV = 'q8_0'; KvDraft = 'q8_0'; OvTensor = 'blk.64.*=CUDA1'; Mm = '3080'
+            Batch = 8192; Ubatch = 512; ImageMin = 1024; ImageMax = 2048; MtmdBatch = 1024; CacheRam = 32768 }
 }
 
 # Size presets WITHIN a profile. max = the profile's own measured ceiling.
@@ -191,7 +117,7 @@ $script:MSCuda0MustContain = '5070 Ti'
 # Which adapter -Bind lan MUST use, as an InterfaceAlias prefix ('Ethernet', 'Wi-Fi', 'Realtek'...).
 # Empty = auto-detect, and refuse when more than one adapter is a candidate. This box runs a PVC
 # VPN adapter, and a VPN that raises its own default route is indistinguishable from the LAN in the
-# routing table — so on a VPN day an unpinned auto-detect refuses to boot rather than guess.
+# routing table - so on a VPN day an unpinned auto-detect refuses to boot rather than guess.
 # Set this once and the guess becomes a fact: same idea as MSCuda0MustContain above, which pins the
 # CUDA device ORDER for exactly the same reason (a wrong silent pick looks healthy and serves nobody).
 $script:MSLanAdapterPin = ''
@@ -245,7 +171,7 @@ function Get-MSWslAddress {
 
 function Get-MSLanAddress {
     <#
-      The IPv4 a client on the physical LAN reaches this box on — what -Bind lan binds and what a
+      The IPv4 a client on the physical LAN reaches this box on - what -Bind lan binds and what a
       LAN firewall rule must open. Where Get-MSWslAddress can match an adapter by NAME (the Hyper-V
       switch is always 'vEthernet (WSL...'), the LAN adapter has no stable name on this box, so it
       is found by ROUTE: an adapter that carries a default route, holds a non-APIPA IPv4, and is
@@ -253,7 +179,7 @@ function Get-MSLanAddress {
 
       Returns $null when there is no candidate at all, otherwise:
         .Ambiguous   $true when more than one adapter survived the filter and no pin chose one
-        .Candidates  every survivor (alias / IP / subnet / metric) — printed verbatim on refusal
+        .Candidates  every survivor (alias / IP / subnet / metric) - printed verbatim on refusal
         .IP .Prefix .Alias .Subnet   present ONLY when .Ambiguous is $false
       Ambiguity is reported, never resolved by ranking: the lowest metric is a routing-table
       preference, not evidence about which network the operator means, and both answers advertise
@@ -306,12 +232,12 @@ function Resolve-MSBind {
       ONE place that turns a -Bind keyword into an address, so serve.ps1's key gate, start.ps1's
       readiness poll, the advertised baseUrl and the firewall hint cannot drift apart. Before this
       existed, start.ps1 and serve.ps1 each carried their own copy of the mapping, and -Bind
-      0.0.0.0 made start.ps1 poll and advertise a WILDCARD (http://0.0.0.0:8000) — which is not an
+      0.0.0.0 made start.ps1 poll and advertise a WILDCARD (http://0.0.0.0:8000) - which is not an
       address anyone can put in a client config.
 
         wsl / loopback / 127.x / a literal address   as before
         lan    the single physical-LAN IPv4 (Get-MSLanAddress), refusing if it cannot name one
-        all    0.0.0.0: every face at once, so LAN and WSL clients are both served
+        all    0.0.0.0: every face at once, so LAN and WSL clients are both served (the default)
 
       Returns $null after printing the reason, or an object:
         .BindHost     goes to --host
@@ -332,7 +258,7 @@ function Resolve-MSBind {
         }
         if ($lanOnly) {
             Write-Host '  or name the adapter once:  $MSLanAdapterPin in win\config.ps1' -ForegroundColor Yellow
-            Write-Host '  or bind it explicitly:     -Bind <ip>  ·  or serve every face: -Bind all' -ForegroundColor Yellow
+            Write-Host '  or bind it explicitly:     -Bind <ip>  |  or serve every face: -Bind all' -ForegroundColor Yellow
         }
         return $null
     }
@@ -343,30 +269,28 @@ function Resolve-MSBind {
                                       Faces = @(Face 'this box' '127.0.0.1' $Port); Hint = '' }
         }
         '^all$|^any$|^0\.0\.0\.0$' {
-            # The bind itself needs no adapter knowledge — 0.0.0.0 IS every adapter — so an
-            # unresolved LAN address is a note about the hint and the banner, never a refusal.
+            # The bind itself needs no adapter knowledge - 0.0.0.0 IS every adapter - so an
+            # unnamed LAN or WSL address is a note, never a refusal. Polls 127.0.0.1, never the wildcard.
             $lan = Get-MSLanAddress
+            $wsl = Get-MSWslAddress
             $faces = @()
-            $hint  = ''
             if ($lan -and -not $lan.Ambiguous) {
                 $faces += Face 'from LAN' $lan.IP $Port
-                $hint  = ("New-NetFirewallRule -DisplayName 'ModelServe llama-server (LAN)' " +
-                          "-Direction Inbound -Action Allow -Protocol TCP -LocalPort $Port " +
-                          "-RemoteAddress {0} -Profile Any" -f $lan.Subnet)
             } elseif ($lan) {
-                Write-Host '  note: LAN adapter ambiguous, so the LAN baseUrl and the firewall hint' -ForegroundColor Yellow
-                Write-Host '        could not name one — the wildcard bind still covers it:' -ForegroundColor Yellow
+                Write-Host '  note: LAN adapter ambiguous, so no LAN baseUrl is printed. Candidates:' -ForegroundColor Yellow
                 foreach ($c in $lan.Candidates) {
                     Write-Host ('        {0,-28} {1}/{2}' -f $c.Alias, $c.IP, $c.Prefix) -ForegroundColor Yellow
                 }
-                $hint = "... -LocalPort $Port -RemoteAddress <your LAN subnet> -Profile Any"
             } else {
-                Write-Host '  note: no default-route IPv4 adapter found — is the LAN cable up?' -ForegroundColor Yellow
-                $hint = "... -LocalPort $Port -RemoteAddress <your LAN subnet> -Profile Any"
+                Write-Host '  note: no default-route IPv4 adapter found - is the LAN cable up?' -ForegroundColor Yellow
             }
-            $wsl = Get-MSWslAddress
             if ($wsl) { $faces += Face 'from WSL' $wsl.IP $Port }
             $faces += Face 'this box' '127.0.0.1' $Port
+            # LocalSubnet = the directly attached networks (LAN, WSL). The WSL subnet is named too, in case it is not local.
+            $remote = 'LocalSubnet' + $(if ($wsl) { ',' + $wsl.Subnet } else { '' })
+            $hint = ("New-NetFirewallRule -DisplayName 'ModelServe llama-server (LAN+WSL)' " +
+                     "-Direction Inbound -Action Allow -Protocol TCP -LocalPort $Port " +
+                     "-RemoteAddress $remote -Profile Any")
             [Console]::Error.WriteLine('bind = 0.0.0.0  (every interface: LAN + WSL + local)')
             return [pscustomobject]@{ BindHost = '0.0.0.0'; PollHost = '127.0.0.1'; Keyword = 'all'
                                       Faces = $faces; Hint = $hint }
@@ -383,7 +307,7 @@ function Resolve-MSBind {
                 } else {
                     $msg = 'refusing -Bind lan: more than one adapter carries a default route, so '
                     $msg += 'the LAN address is not uniquely determined. This is the PVC VPN adapter '
-                    $msg += 'raising a route — do not guess which one the operator means.'
+                    $msg += 'raising a route - do not guess which one the operator means.'
                 }
                 return Refuse $msg $lan.Candidates $true
             }
@@ -451,7 +375,8 @@ function Test-MSFlagSupport {
     param([string]$Exe, [string]$Flag)
     if (-not (Test-Path $Exe)) { return 'exe absent' }
     $t = (Get-MSNative -Exe $Exe -Arguments @('--help')) -join "`n"
-    if ($t -match ('(?m)^\s*' + [regex]::Escape($Flag))) { return 'supported' }
+    # Match flag at line start OR after a comma+space (e.g., "-cdisk, --cache-disk PATH")
+    if ($t -match ('(?m)(^\s*|,\s*)' + [regex]::Escape($Flag))) { return 'supported' }
     return ('NO (no {0} in --help)' -f $Flag)
 }
 
@@ -493,4 +418,115 @@ function Get-MSHealth {
         return (Invoke-WebRequest -UseBasicParsing -TimeoutSec $TimeoutSec `
                 -Uri ('http://{0}:{1}/health' -f $Host_, $Port)).Content
     } catch { return $null }
+}
+
+# ---- process identity -----------------------------------------------------
+# start.ps1 writes server.state (who it started, with creation times); stop.ps1 signals only what
+# still matches it. A PID alone is not identity: Windows reuses PIDs. StartTime (creation) is.
+$script:MSState = Join-Path $script:MSRoot 'server.state'
+
+# The binary serve.ps1 execs. One resolver, so start.ps1 and serve.ps1 agree on the path.
+function Resolve-MSExe {
+    param([string]$Bin, [string]$Track)
+    if ($Bin) { return [System.IO.Path]::GetFullPath($Bin) }
+    if ($Track -eq 'prebuilt') { return $script:MSExe }
+    if ($Track -eq '32303') { return $script:MSExe32303 }
+    return $script:MSExePatched
+}
+
+# Creation time of a live PID, in UTC ticks.
+function Get-MSTicks {
+    param([int]$ProcId)
+    $p = [System.Diagnostics.Process]::GetProcessById($ProcId)
+    try { return $p.StartTime.ToUniversalTime().Ticks } finally { $p.Dispose() }
+}
+
+# 'ok' = the PID runs the process recorded. The Process object holds a handle, and while we hold
+# it the PID cannot be reused, so a later signal or kill hits the same process we verified.
+# Caller disposes .Proc. 'gone' = no such process. 'reused' = same PID, different creation time.
+function Open-MSProcess {
+    param([int]$ProcId, [long]$Ticks)
+    $p = $null
+    try { $p = [System.Diagnostics.Process]::GetProcessById($ProcId) } catch { return [pscustomobject]@{ State = 'gone'; Proc = $null } }
+    $st = $null
+    try { if (-not $p.HasExited) { $st = $p.StartTime.ToUniversalTime().Ticks } } catch { }
+    if ($null -eq $st) { $p.Dispose(); return [pscustomobject]@{ State = 'gone'; Proc = $null } }
+    if ($st -ne $Ticks) { $p.Dispose(); return [pscustomobject]@{ State = 'reused'; Proc = $null } }
+    return [pscustomobject]@{ State = 'ok'; Proc = $p }
+}
+
+function Read-MSState {
+    if (-not (Test-Path -LiteralPath $script:MSState)) { return $null }
+    $h = @{}
+    foreach ($l in (Get-Content -LiteralPath $script:MSState -ErrorAction SilentlyContinue)) {
+        if ($l -match '^([a-z_]+)=(.*)$') { $h[$matches[1]] = $matches[2] }
+    }
+    return $h
+}
+
+function Write-MSState {
+    param([hashtable]$S)
+    $lines = @($S.Keys | Sort-Object | ForEach-Object { '{0}={1}' -f $_, $S[$_] })
+    Set-Content -LiteralPath $script:MSState -Value $lines -Encoding ASCII
+}
+
+# PIDs listening on $Port. Retries: an empty answer can be a slow query under AV, not a free port.
+function Get-MSPortOwners {
+    param([int]$Port, [int]$Tries = 1)
+    for ($t = 0; $t -lt $Tries; $t++) {
+        $o = @(Get-NetTCPConnection -State Listen -LocalPort $Port -ErrorAction SilentlyContinue |
+               ForEach-Object { [int]$_.OwningProcess } | Sort-Object -Unique)
+        if ($o.Count) { return $o }
+        if ($t + 1 -lt $Tries) { Start-Sleep -Seconds 1 }
+    }
+    return @()
+}
+
+# True when $ProcId runs $Exe and has $AncestorPid among its parents (serve.ps1 -> Launcher -> server).
+function Test-MSDescendant {
+    param([int]$ProcId, [int]$AncestorPid, [string]$Exe)
+    $c = Get-CimInstance Win32_Process -Filter "ProcessId=$ProcId" -ErrorAction SilentlyContinue
+    if (-not $c -or -not $c.ExecutablePath -or ($c.ExecutablePath -ine $Exe)) { return $false }
+    $cur = [int]$c.ParentProcessId
+    for ($i = 0; $i -lt 8 -and $cur -gt 0; $i++) {
+        if ($cur -eq $AncestorPid) { return $true }
+        $pc = Get-CimInstance Win32_Process -Filter "ProcessId=$cur" -ErrorAction SilentlyContinue
+        if (-not $pc) { return $false }
+        $cur = [int]$pc.ParentProcessId
+    }
+    return $false
+}
+
+# A process proves it is the SERVING llama-server only by its argv: model, host and port present, and
+# no probe flag. Probes (--help, --list-devices) run from serve.ps1 for a few seconds and must never be
+# taken for the server.
+function Test-MSServingArgv {
+    param([string]$CmdLine)
+    if (-not $CmdLine) { return $false }
+    $t = ' ' + $CmdLine + ' '
+    if ($t -match '\s--help\s|\s--list-devices\s|\s-h\s') { return $false }
+    return ($t -match '\s-m\s' -and $t -match '\s--host\s' -and $t -match '\s--port\s')
+}
+
+# All descendants of the roots (breadth-first, up to MaxDepth levels), as CIM process objects.
+function Get-MSDescendants {
+    param([int[]]$Roots, [int]$MaxDepth = 4)
+    $all = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
+    $out = @()
+    $frontier = @($Roots)
+    for ($d = 0; $d -lt $MaxDepth -and $frontier.Count; $d++) {
+        $next = @()
+        foreach ($c in $all) {
+            if ($frontier -contains [int]$c.ParentProcessId) { $out += $c; $next += [int]$c.ProcessId }
+        }
+        $frontier = $next
+    }
+    return $out
+}
+
+# Descendants of the roots that run $Exe and whose argv proves they serve.
+function Get-MSServingUnder {
+    param([int[]]$Roots, [string]$Exe)
+    return @(Get-MSDescendants -Roots $Roots | Where-Object {
+        $_.ExecutablePath -and ($_.ExecutablePath -ieq $Exe) -and (Test-MSServingArgv $_.CommandLine) })
 }

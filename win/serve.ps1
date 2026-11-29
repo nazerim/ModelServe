@@ -5,7 +5,7 @@
   ".\serve.ps1" is refused with "is not digitally signed"; cmd.exe is not subject to
   ExecutionPolicy and -ExecutionPolicy Bypass sets Process scope, which outranks LocalMachine):
 
-      serve.cmd                                   # q3 (default), WSL-safe ceiling, bound for WSL clients
+      serve.cmd                                   # q5 (default), 262,144 ceiling, bound for LAN + WSL
       serve.cmd -P q4 -Tier medium
       serve.cmd -Tier large                       # 163,840 ctx: most VRAM headroom
       serve.cmd -DryRun                           # print the resolved command, launch nothing
@@ -15,11 +15,11 @@
   serve.cmd does, and what the WSL-side harness scripts do: from WSL, call
   powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\ModelServe\win\...)
 
-  -Bind defaults to 'wsl': the vEthernet (WSL) adapter address, so a client inside WSL can
-  reach it while the LAN cannot. 'lan' = the LAN adapter's single IPv4 (refusing to guess when
-  more than one adapter carries a default route); 'all' = 0.0.0.0, every face at once, so LAN
-  and WSL clients both work. Every non-loopback bind REQUIRES LLAMA_API_KEY (same policy as
-  serve.sh - llama-server's CORS is '*' by default).
+  -Bind defaults to 'all' (0.0.0.0), so LAN and WSL clients both reach it. 'wsl' = the vEthernet
+  (WSL) adapter only; 'lan' = the LAN adapter's single IPv4 (refusing to guess when more than one
+  adapter carries a default route); 'loopback' = this box only. Every non-loopback bind REQUIRES
+  LLAMA_API_KEY (same policy as serve.sh - llama-server's CORS is '*' by default). Nothing here
+  changes a firewall rule: the printed hint is for you to run, once, elevated.
   Everything is env-overridable too, so start.ps1 and a Task Scheduler entry can pass knobs
   without editing this file:  $env:Q / $env:CTX / $env:SPLIT / ...
 
@@ -27,12 +27,10 @@
 #>
 [CmdletBinding()]
 param(
-    # Default profile since 2026-09-26: q3 (Q3_K_XL at 229,376 with 1024/128). q3l was retired the
-    # same day - it measured the SAME margin as q3 at 229,376, so its smaller batch was not the
-    # thing buying the room. Use -Tier / -Ctx for a smaller window, -P q4s|q4 for the other quants.
-    [string]$Q      = $(if ($env:Q)      { $env:Q }      else { 'q3' }),
+    # Default profile: q5 (Q5_K_M). q4 is the other one (Q4_K_XL). Use -Tier / -Ctx for a smaller window.
+    [string]$Q      = $(if ($env:Q)      { $env:Q }      else { 'q5' }),
     # -P is the real name for what is being selected: a PROFILE (gguf + context + batch + ceiling
-    # + alias). -Q stays a synonym so "Q=q4s" keeps working from both sides of the bridge.
+    # + alias). -Q stays a synonym so "Q=q4" keeps working from both sides of the bridge.
     [string]$P      = $(if ($env:P)      { $env:P }      else { '' }),
     [string]$Tier   = $(if ($env:TIER)  { $env:TIER }  else { 'max' }),
     [string]$Model    = $(if ($env:MODEL)   { $env:MODEL }   else { '' }),
@@ -41,18 +39,22 @@ param(
     [int]$Npred   = $(if ($env:NPRED)  { [int]$env:NPRED }  else { 32768 }),
     [string]$Split  = $(if ($env:SPLIT)  { $env:SPLIT }   else { '' }),       # '' = the profile default
     [string]$Ngl    = $(if ($env:NGL -or $env:NGL -eq '0') { $env:NGL } else { '99' }),
-    [string]$Kv     = $(if ($env:KV)     { $env:KV }      else { 'q8_0' }),
+    # K cache type. Empty = the profile's (q8_0 without a profile).
+    [string]$Kv     = $(if ($env:KV)     { $env:KV }      else { '' }),
+    # V cache type (-ctv). Empty = the profile's, else same as -Kv. Mixed example: -Kv q8_0 -KvV q4_0.
+    [string]$KvV    = $(if ($env:KVV)    { $env:KVV }     else { '' }),
     # Draft-context KV type (-ctkd/-ctvd). Empty = llama.cpp's own default, which is f16 EVEN WHEN
-    # the target is q8_0 - so the MTP head's KV quietly costs ~4 KiB/token on the 3080. Baked into
-    # the q3 profile because 229,376 does not fit without it (see config.ps1).
+    # the target is q8_0 - so the MTP head's KV quietly costs ~4 KiB/token on the 3080. The profile sets it.
     [string]$KvDraft  = $(if ($env:KVDRAFT) { $env:KVDRAFT } else { '' }),
     # Per-tensor device pin (-ot). The right-hand side is a DEVICE buffer type on this build
     # (CPU / CUDA0 / CUDA1), which is what makes pinning one layer possible at all -
     # --spec-draft-device does nothing for an in-file MTP head.
     [string]$OvTensor = $(if ($env:OVTENSOR) { $env:OVTENSOR } else { '' }),
-    [string]$Mm     = $(if ($env:MM)     { $env:MM }      else { 'cpu' }),
-    [int]$Batch   = $(if ($env:BATCH)  { [int]$env:BATCH }  else { 1024 }),
-    [int]$Ubatch  = $(if ($env:UBATCH) { [int]$env:UBATCH } else { 256 }),
+    # mmproj device. Empty = the profile's (cpu without a profile).
+    [string]$Mm     = $(if ($env:MM)     { $env:MM }      else { '' }),
+    # 0 = the profile's value (8192/256 for q5, 8192/512 for q4; 1024/256 without a profile).
+    [int]$Batch   = $(if ($env:BATCH)  { [int]$env:BATCH }  else { 0 }),
+    [int]$Ubatch  = $(if ($env:UBATCH) { [int]$env:UBATCH } else { 0 }),
     [string]$MinP = $(if ($env:MINP)   { $env:MINP }        else { '0' }),
     # MTP draft speculation. On this box the draft context is a SECOND allocation on top of the
     # 12 GiB of mapped weights, and native Windows has to fit it inside the host commit limit
@@ -65,7 +67,7 @@ param(
     # without this knob a ladder run at 212,992 would be silently clamped to 196,608 and report a
     # PASS for a configuration that was never actually booted - the most dangerous kind of fake.
     [int]$Ceil    = $(if ($env:CEIL)   { [int]$env:CEIL }   else { 0 }),
-    [string]$Bind   = $(if ($env:BIND)   { $env:BIND }      else { 'wsl' }),
+    [string]$Bind   = $(if ($env:BIND)   { $env:BIND }      else { 'all' }),
     [string]$Alias  = $(if ($env:ALIAS)  { $env:ALIAS }     else { '' }),
     # -Bin swaps in a different llama-server.exe (e.g. the patched CUDA build that carries
     # --cache-dir). -CacheDir/-CacheMax steer the disk prompt cache; -NoCacheDir turns it off.
@@ -76,8 +78,18 @@ param(
     # Checkpoint budget for the disk tier (0 = send nothing and accept llama.cpp's own defaults).
     [int]$Ctxcp       = $(if ($env:CTXCP) { [int]$env:CTXCP } else { -1 }),
     [int]$Cms         = $(if ($env:CMS)   { [int]$env:CMS }   else { -1 }),
+    # RAM prompt cache (--cache-ram MiB). -1 = the profile's value (none without one); 0 turns it off.
+    [int]$CacheRam    = $(if ($env:CACHE_RAM) { [int]$env:CACHE_RAM } else { -1 }),
+    [ValidateSet('prebuilt','28092','32303')][string]$Track = $(if ($env:TRACK) { $env:TRACK } else { '32303' }),
     [switch]$NoCacheDir,
     [switch]$NoVerify,
+    # Image/mtmd limits (llama.cpp -- --image-min-tokens, --image-max-tokens, --mtmd-batch-max-tokens).
+    # 0 = the profile's value (1024/1024/1024 without a profile).
+    [int]$ImageMinTokens = 0,
+    [int]$ImageMaxTokens = 0,
+    [int]$MtmdBatchMaxTokens = 0,
+    # 32303 log file. start.ps1 names it so it can watch it; empty = serve.ps1 picks one.
+    [string]$ServerLog = '',
     [switch]$DryRun,
     [Parameter(ValueFromRemainingArguments = $true)][string[]]$ExtraArgs
 )
@@ -91,13 +103,8 @@ if (-not $ModelDir) { $ModelDir = $script:MSModels }
 # Which binary we are about to exec, and what the cache was asked to do. $Exe rather than
 # $script:MSExe everywhere below: the cache probe, the assertions, the printed command and the
 # exec must all describe the SAME binary, or the summary lies about the boot.
-# The PATCHED build is the default when it is installed, because it is the only one with
-# --cache-dir. $script:MSExe stays the pinned prebuilt so install-windows.ps1 keeps describing the
-# release track it downloads - but note that a default boot is therefore NOT the b11034 build the
-# ceilings/splits in config.ps1 were measured on; the summary records which one ran (BIN=...).
-if ($Bin) { $Exe = $Bin }
-elseif (Test-Path $script:MSExePatched) { $Exe = $script:MSExePatched }
-else { $Exe = $script:MSExe }
+# Track selects the binary: prebuilt (b11034, no disk), 28092 (patched --cache-dir), 32303 (upstream PR 32303 --cache-disk).
+$Exe = Resolve-MSExe -Bin $Bin -Track $Track   # same resolver start.ps1 uses (config.ps1)
 $ExeParent = Split-Path -Parent $Exe                                  # bare 'llama-server.exe' has no parent
 $ExeTag    = $(if ($ExeParent) { (Split-Path -Leaf $ExeParent) -replace '_', '' } else { 'cwd' })
 if (-not $CacheDir -and -not $NoCacheDir) { $CacheDir = $script:MSCacheDir }
@@ -110,6 +117,8 @@ if ($CacheMax -eq 0) {
     [Console]::Error.WriteLine('note: -CacheMax 0 means "no disk tier"; booting without --cache-dir.')
     $NoCacheDir = $true; $CacheDir = ''
 }
+# -NoCacheDir wins over -CacheDir and CACHE_DIR: no cache flags are sent below.
+if ($NoCacheDir) { $CacheDir = '' }
 # -1 means "caller said nothing": take config's budget. 0 stays an explicit "omit the flag".
 if ($Ctxcp -eq -1) { $Ctxcp = $script:MSCtxcp }
 if ($Cms   -eq -1) { $Cms   = $script:MSCms }
@@ -122,7 +131,7 @@ $CacheAsked = [bool]($PSBoundParameters.ContainsKey('CacheDir') -or $PSBoundPara
 $CeilReq = $Ceil
 
 # ---- resolve profile + tier ---------------------------------------------
-# -P names a profile (q3|q4s|q4). -Q is a synonym, so the WSL habit of "Q=q4s TIER=medium"
+# -P names a profile (q5|q4). -Q is a synonym, so the WSL habit of "Q=q4 TIER=medium"
 # keeps working on both sides; when both are given, -P wins.
 if ($P) { $Q = $P }
 if (-not $script:MSProfiles.Contains($Q) -and -not $Model) {
@@ -137,7 +146,7 @@ if ($Model) {
     $Ceil = $CeilReq; $prof = $null
     $ModelPath = $Model
     if (-not $Alias) { $Alias = 'qwen3.8-27b' }
-    if (-not $Split) { $Split = '47,19' }   # same count form the q3 profile now uses
+    if (-not $Split) { $Split = '47,19' }   # the split this path has always booted with
 } else {
     $prof  = $script:MSProfiles[$Q]
     $ModelPath = Join-Path $ModelDir $prof.File
@@ -145,21 +154,33 @@ if ($Model) {
     if ($CeilReq) { $Ceil = $CeilReq }                  # unless the caller was explicit
     if (-not $Alias) { $Alias = $prof.Alias }
     if (-not $Split) { $Split = $prof.Split }
-    # The profile's batch applies only when nobody asked otherwise. q3's 229,376 was measured WITH
-    # 1024/128; the same context at ubatch 256 costs ~130 MiB, and the 196,608 row measured 275 MiB
-    # at 212,992/1024/256, so letting the batch silently fall back would turn a SAFE profile into a
-    # borderline one.
-    if ($prof.Batch -and -not $PSBoundParameters.ContainsKey('Batch') -and -not $env:BATCH) {
-        $Batch = [int]$prof.Batch
-        # -Ubatch is honoured independently of -Batch: a caller asking only for a smaller ubatch
-        # must not have it silently rewritten to the profile's value.
-        if (-not $PSBoundParameters.ContainsKey('Ubatch') -and -not $env:UBATCH) { $Ubatch = [int]$prof.Ubatch }
-    }
+    # Profile values fill in only what the caller left unset (param or env). Unset = empty, 0 or -1.
+    # Batch and ubatch are independent: a profile batch that is not measured with a caller ubatch is
+    # the caller's call, and the check below refuses an invalid pair.
+    if (-not $Kv)     { $Kv     = $prof.Kv }
+    # Caller sets only -Kv: V follows K, as before. The profile's V is used when K is the profile's K.
+    if (-not $KvV)    { $KvV    = if ($Kv -eq $prof.Kv) { $prof.KvV } else { $Kv } }
+    if (-not $Mm)     { $Mm     = $prof.Mm }
+    if (-not $Batch)  { $Batch  = [int]$prof.Batch }
+    if (-not $Ubatch) { $Ubatch = [int]$prof.Ubatch }
+    if (-not $ImageMinTokens)     { $ImageMinTokens     = [int]$prof.ImageMin }
+    if (-not $ImageMaxTokens)     { $ImageMaxTokens     = [int]$prof.ImageMax }
+    if (-not $MtmdBatchMaxTokens) { $MtmdBatchMaxTokens = [int]$prof.MtmdBatch }
+    if ($CacheRam -lt 0) { $CacheRam = [int]$prof.CacheRam }
     # Same rule as the batch: the profile's pin and draft-KV apply unless the caller asked for
     # something else, so an A/B can override either one without editing config.ps1.
     if ($prof.OvTensor -and -not $PSBoundParameters.ContainsKey('OvTensor') -and -not $env:OVTENSOR) { $OvTensor = $prof.OvTensor }
     if ($prof.KvDraft  -and -not $PSBoundParameters.ContainsKey('KvDraft')  -and -not $env:KVDRAFT)  { $KvDraft  = $prof.KvDraft }
 }
+# Defaults for what no profile supplied (-Model, or a blank field): the values these knobs always had.
+if (-not $Kv)     { $Kv = 'q8_0' }
+if (-not $KvV)    { $KvV = $Kv }
+if (-not $Mm)     { $Mm = 'cpu' }
+if (-not $Batch)  { $Batch = 1024 }
+if (-not $Ubatch) { $Ubatch = 256 }
+if (-not $ImageMinTokens)     { $ImageMinTokens = 1024 }
+if (-not $ImageMaxTokens)     { $ImageMaxTokens = 1024 }
+if (-not $MtmdBatchMaxTokens) { $MtmdBatchMaxTokens = 1024 }
 # `none` is the documented way to ask for NO pin / NO draft-KV override on a profile that ships
 # with them. An empty string would be the obvious spelling but it does not survive
 # `powershell -File` from WSL (the argument can vanish entirely, silently reverting to the
@@ -167,8 +188,8 @@ if ($Model) {
 if ($OvTensor -eq 'none') { $OvTensor = '' }
 if ($KvDraft  -eq 'none') { $KvDraft  = '' }
 
-# Tier picks a size WITHIN a profile; max = that profile's measured ceiling. A smaller tier on q3
-# still uses 1024/128 rather than carrying a second set of numbers nobody has measured.
+# Tier picks a size WITHIN a profile; max = that profile's measured ceiling. A smaller tier keeps the
+# profile's batch, KV and pins rather than carrying a second set of numbers nobody has measured.
 $CtxWant = $Ctx
 if (-not $CtxWant) {
     $tierCtx = [int]$script:MSTiers[$Tier]
@@ -193,7 +214,7 @@ if (-not (Test-Path $Exe)) {
 if (-not (Test-Path $ModelPath)) {
     Write-Host "no such model: $ModelPath" -ForegroundColor Red
     Write-Host "  models live on NTFS for the native server; copy them with:" -ForegroundColor Red
-    Write-Host "      install-windows.cmd -Models q3,mmproj" -ForegroundColor Red
+    Write-Host "      install-windows.cmd -Models q5,mmproj" -ForegroundColor Red
     exit 1
 }
 $Mmproj = Join-Path $ModelDir 'mmproj-F16.gguf'
@@ -223,13 +244,27 @@ if ($key) { $env:LLAMA_API_KEY = $key.Value }   # the child inherits; argv stays
 
 # llama.cpp commit), so entries from another profile - or another size/batch/KV within one profile -
 # are not merely unusable: the startup sweep classifies them as foreign and DELETES them. Seen live:
-# a q3l boot's five entries, 38 GiB, removed twelve seconds into a q3 boot, and the resumed session
-# then re-prefilled 73k tokens. The directory name therefore carries every part of the identity that
-# survives a boot: profile, resolved ctx, batch, ubatch and KV type (underscores dropped, because the
-# harness field parser only accepts [A-Za-z0-9.,/-]).
+# The directory name carries every part of the identity that survives a boot: model (profile name, or
+# file stem with -Model), resolved ctx, split, batch/ubatch, KV types and a hash of -OvTensor. Characters outside
+# [A-Za-z0-9.-] are dropped (underscores too), since the harness field parser only accepts [A-Za-z0-9.,/-].
+# Reject drive-relative paths (C:cache32303), a sign of WSL mangling. Test the raw value: GetFullPath hides it.
+if (-not $NoCacheDir -and $CacheDir -match '^[A-Za-z]:(?![\\/])') {
+    Write-Host ("refusing: -CacheDir '$CacheDir' has no slash after the drive letter (WSL mangling?). Use C:/... form.") -ForegroundColor Red
+    exit 2
+}
 $CacheId = ''
 if ($CacheDir -and $CacheDirWasDefault) {
-    $CacheId  = '{0}-{1}-{2}x{3}-{4}' -f $Q, $CtxWant, $Batch, $Ubatch, ($Kv -replace '_', '')
+    $ModelTag = if ($Model) { [System.IO.Path]::GetFileNameWithoutExtension($Model) } else { $Q }
+    $KvId     = ($Kv -replace '_', '')
+    if ($KvV -ne $Kv) { $KvId += 'v' + ($KvV -replace '_', '') }
+    $SplitId  = $Split -replace '[^A-Za-z0-9.]', 'x'
+    # -OvTensor pin: 8 hex digits of its SHA-256, so layouts that differ only by -ot get separate dirs.
+    $PinId    = ''
+    if ($OvTensor) {
+        $pinHex = [BitConverter]::ToString([System.Security.Cryptography.SHA256]::Create().ComputeHash([System.Text.Encoding]::UTF8.GetBytes($OvTensor))) -replace '-', ''
+        $PinId  = '-pin' + $pinHex.Substring(0, 8).ToLower()
+    }
+    $CacheId  = '{0}-{1}-s{2}-{3}x{4}-{5}{6}' -f ($ModelTag -replace '[^A-Za-z0-9.-]', ''), $CtxWant, $SplitId, $Batch, $Ubatch, $KvId, $PinId
     $CacheDir = Join-Path $script:MSCacheDir $CacheId
 } elseif ($CacheDir) {
     $CacheId = (Split-Path -Leaf $CacheDir) -replace '_', ''
@@ -237,21 +272,27 @@ if ($CacheDir -and $CacheDirWasDefault) {
     catch { }                                                        # serve.cmd (cwd C:\) and start.ps1
 }
 if ($CacheId) { $CacheId = $CacheId -replace '_', '' }
+# Forward slashes survive WSL/bash unquoted
+if ($CacheDir) { $CacheDir = $CacheDir -replace '\\', '/' }
 
-# Probed, never assumed. --cache-dir exists only in a master + PR 28092 build; appending it to a
-# binary that does not know it aborts the boot with "invalid argument", and omitting it while
-# printing CACHE=... would record a configuration that never ran. So ask the binary itself.
+# Probed, never assumed. Cache flags differ by track: 28092 uses --cache-dir/--cache-dir-max; 32303 uses --cache-disk/--cache-disk-max-size.
 $CacheTag = 'off'
 if (-not $NoCacheDir -and $CacheDir) {
-    if ((Test-MSFlagSupport -Exe $Exe -Flag '--cache-dir') -ne 'supported') {
+    $cacheFlag  = if ($Track -eq '32303') { '--cache-disk' } else { '--cache-dir' }
+    $cacheMaxFlag = if ($Track -eq '32303') { '--cache-disk-max-size' } else { '--cache-dir-max' }
+    if ((Test-MSFlagSupport -Exe $Exe -Flag $cacheFlag) -ne 'supported') {
         if ($CacheAsked) {
-            Write-Host "refusing: this llama-server has no --cache-dir." -ForegroundColor Red
+            Write-Host ("refusing: this llama-server has no $cacheFlag.") -ForegroundColor Red
             Write-Host "  binary: $Exe" -ForegroundColor Red
-            Write-Host "  --cache-dir needs a build of master + PR 28092 (see win/README.md, Disk KV cache)." -ForegroundColor Red
+            if ($Track -eq '32303') {
+                Write-Host "  --cache-disk needs a build of master + PR 32303 (see win/README.md)." -ForegroundColor Red
+            } else {
+                Write-Host "  --cache-dir needs a build of master + PR 28092 (see win/README.md, Disk KV cache)." -ForegroundColor Red
+            }
             Write-Host "  either point -Bin at such a build, or say -NoCacheDir to boot RAM-only." -ForegroundColor Red
             exit 2
         }
-        [Console]::Error.WriteLine("note: $Exe has no --cache-dir - prompt cache stays RAM-only.")
+        [Console]::Error.WriteLine("note: $Exe has no $cacheFlag - prompt cache stays RAM-only.")
         $CacheDir = ''
         $CacheTag = 'unsupported'
     } else {
@@ -259,7 +300,8 @@ if (-not $NoCacheDir -and $CacheDir) {
         # The tag goes on the record line, and prof_field() in win/wsl-harness.sh only accepts
         # [A-Za-z0-9.,/-] - a Windows path with backslashes parses as "C", a plausible WRONG value
         # instead of nothing. So the record carries the identity leaf, not the full path.
-        $CacheTag = '{0}/{1}MiB' -f $CacheId, $CacheMax
+        $cacheMaxLabel = if ($Track -eq '32303') { 'diskMiB' } else { 'MiB' }
+        $CacheTag = '{0}/{1}{2}' -f $CacheId, $CacheMax, $cacheMaxLabel
         if (-not $DryRun) {
             # One instance per cache dir: entries are opened with an exclusive handle, and an
             # instance that cannot read a sibling's metadata deletes it in its startup sweep.
@@ -272,7 +314,7 @@ if (-not $NoCacheDir -and $CacheDir) {
             # otherwise odd path and $ErrorActionPreference is Stop, which would abort the launch with
             # a .NET message instead of the server's own output.
             try {
-                $drv = New-Object System.IO.DriveInfo (($CacheDir -replace '\\.*', '\') + ':')
+                $drv = New-Object System.IO.DriveInfo ([System.IO.Path]::GetPathRoot($CacheDir))
                 $freeGB = [math]::Round($drv.AvailableFreeSpace / 1GB, 1)
                 if ($freeGB -lt (($CacheMax / 1024) + 20)) {
                     [Console]::Error.WriteLine(("note: {0} GB free for a {1} MiB cache cap; an entry costs ~448 MiB + ~46 KiB/token." -f $freeGB, $CacheMax))
@@ -297,7 +339,7 @@ $A = @(
     '-m', $ModelPath
     '--mmproj', $Mmproj
     '--jinja'
-    '--image-min-tokens', '1024'
+    '--image-min-tokens', "$ImageMinTokens", '--image-max-tokens', "$ImageMaxTokens", '--mtmd-batch-max-tokens', "$MtmdBatchMaxTokens"
     '-sm', 'layer'
     '-c', "$CtxWant", '-np', '1'
     '-n', "$Npred"
@@ -310,7 +352,7 @@ $A = @(
 if ($Split) { $A += @('--tensor-split', $Split) }
 if ($Spec -and $Spec -ne 'none') { $A += @('--spec-type', $Spec, '--spec-draft-n-max', "$SpecMax") }
 if ($Ngl)   { $A += @('-ngl', $Ngl) }
-if ($Kv)    { $A += @('-ctk', $Kv, '-ctv', $Kv) }
+if ($Kv)    { $A += @('-ctk', $Kv, '-ctv', $KvV) }
 if ($KvDraft)  { $A += @('-ctkd', $KvDraft, '-ctvd', $KvDraft) }
 if ($OvTensor) { $A += @('-ot', $OvTensor) }
 $A += @('--min-p', $MinP)
@@ -328,7 +370,20 @@ switch ($Mm) {
     default { Write-Host "Mm must be cpu|3080|cuda0" -ForegroundColor Red; exit 2 }
 }
 # Cache flags go in only when the probe kept $CacheDir alive (see above).
-if ($CacheDir) { $A += @('--cache-dir', $CacheDir, '--cache-dir-max', "$CacheMax") }
+if ($CacheDir) {
+    if ($Track -eq '32303') {
+        $A += @('--cache-disk', $CacheDir, '--cache-disk-max-size', "$CacheMax")
+    } else {
+        $A += @('--cache-dir', $CacheDir, '--cache-dir-max', "$CacheMax")
+    }
+}
+# RAM prompt cache. Not sent when the passthrough already carries --cache-ram (w8 does): never twice.
+if ($CacheRam -ge 0 -and -not (@($ExtraArgs) -match '^--cache-ram(=|$)')) { $A += @('--cache-ram', "$CacheRam") }
+# 32303 runs in its own console, so its output goes to --log-file. start.ps1 passes -ServerLog to watch it.
+if ($Track -eq '32303') {
+    $logFile = if ($ServerLog) { $ServerLog } else { Join-Path $script:MSLogs "server32303-$(Get-Date -Format yyyyMMdd-HHmmss).log" }
+    $A += @('--log-file', $logFile)
+}
 
 # ASSERT the command that will ACTUALLY EXEC - $A plus the passthrough tail. Asserting on $A alone
 # left a hole: `serve.cmd --api-key <secret>` arrives through ValueFromRemainingArguments, lands in
@@ -354,7 +409,10 @@ if ($OvTensor -and ($Final -notcontains '-ot'))   { Write-Host 'internal error: 
 if ($KvDraft  -and ($Final -notcontains '-ctkd')) { Write-Host 'internal error: draft KV type requested but -ctkd absent from argv' -ForegroundColor Red; exit 3 }
 $req = @('--tensor-split', '-ctk')
 if ($Spec -and $Spec -ne 'none') { $req = @("--spec-type $Spec") + $req }
-if ($CacheDir) { $req += @('--cache-dir', '--cache-dir-max') }
+if ($CacheDir) {
+    if ($Track -eq '32303') { $req += @('--cache-disk', '--cache-disk-max-size') }
+    else { $req += @('--cache-dir', '--cache-dir-max') }
+}
 if ($CacheDir -and $Ctxcp -gt 0) { $req += '-ctxcp' }
 if ($CacheDir -and $Cms   -gt 0) { $req += '-cms' }
 foreach ($r in $req) {
@@ -376,11 +434,15 @@ if (-not $NoVerify -and -not $DryRun) {
 }
 
 # Profile first, since that is the noun now (Tier is only the size knob within it).
-$summary = 'P={0} Tier={1} -> CTX={2} NPRED={3} SPLIT={4} NGL={5} KV={6} MM={7} BATCH={8}/{9} MINP={10} SPEC={13} ALIAS={11} BIND={12} AUTH={14} CKPT={15} CACHE={16} BIN={17} PIN={18} KVD={19}' -f `
-    $Q, $Tier, $CtxWant, $Npred, $Split, $Ngl, $Kv, $Mm, $Batch, $Ubatch, $MinP, $Alias, $BindHost, $Spec, $(if ($key) { 'yes' } else { 'no' }), ('{0}/{1}' -f $Ctxcp, $Cms), $CacheTag, $ExeTag, $(if ($OvTensor) { $OvTensor -replace '[^A-Za-z0-9.,/-]','' } else { 'none' }), $(if ($KvDraft) { $KvDraft } else { 'f16' })
+$summary = 'P={0} Tier={1} Track={2} -> CTX={3} NPRED={4} SPLIT={5} NGL={6} KV={7} MM={8} BATCH={9}/{10} MINP={11} SPEC={14} ALIAS={12} BIND={13} AUTH={15} CKPT={16} CACHE={17} BIN={18} PIN={19} KVD={20}' -f `
+    $Q, $Tier, $Track, $CtxWant, $Npred, $Split, $Ngl, $Kv, $Mm, $Batch, $Ubatch, $MinP, $Alias, $BindHost, $Spec, $(if ($key) { 'yes' } else { 'no' }), ('{0}/{1}' -f $Ctxcp, $Cms), $CacheTag, $ExeTag, $(if ($OvTensor) { $OvTensor -replace '[^A-Za-z0-9.,/-]','' } else { 'none' }), $(if ($KvDraft) { $KvDraft } else { 'f16' })
+# Mixed KV only, so the unchanged KV record stays byte-identical. Same charset as PIN above.
+if ($KvV -ne $Kv) { $summary += ' KVV=' + ($KvV -replace '[^A-Za-z0-9.,/-]', '') }
 
 if ($DryRun) {
     Write-Host $summary
+    foreach ($f in $bindRes.Faces) { Write-Host ("url: {0}" -f $f) }
+    if ($bindRes.Hint) { Write-Host ("firewall: " + $bindRes.Hint) }
     Write-Host (' ' + $Exe + ' ' + $flat)
     exit 0
 }
@@ -393,5 +455,16 @@ if ($bindRes.Hint) {
 }
 # exec-equivalent: this script's exit code becomes llama-server's. $Final, so the asserted command
 # and the exec'd command are the same string and cannot disagree.
-& $Exe @Final
+# For 32303 track, launch via Launcher.exe to get CREATE_NEW_CONSOLE | CREATE_NEW_PROCESS_GROUP
+if ($Track -eq '32303') {
+    $launcher = Join-Path $PSScriptRoot 'Launcher.exe'
+    if (-not (Test-Path $launcher)) { Write-Host "Launcher.exe not found" -ForegroundColor Red; exit 1 }
+    $launchArgs = @('launch', $Exe) + $Final
+    & $launcher @launchArgs
+    # Launcher.exe prints the server PID, waits for the server and returns its exit code, so
+    # $LASTEXITCODE below is the server's. start.ps1 sees this process end when the server is gone.
+}
+else {
+    & $Exe @Final
+}
 exit $LASTEXITCODE

@@ -103,16 +103,20 @@ Section 'disk prompt cache'
 # worth surfacing is a cache that silently never fills: an entry costs ~448 MiB + ~46 KiB per
 # token, so a cap smaller than one entry means nothing is ever written (measured: "cache state:
 # 0 prompts" with only a warning). --cache-dir also REPLACES --cache-ram; there is no tiering.
-function CacheSupport($exe) { return (Test-MSFlagSupport -Exe $exe -Flag '--cache-dir') }
+function CacheSupport($exe, $track) {
+    $flag = if ($track -eq '32303') { '--cache-disk' } else { '--cache-dir' }
+    return (Test-MSFlagSupport -Exe $exe -Flag $flag)
+}
 # Report BOTH binaries: which one supports the flag, and which one a plain start.cmd will use.
-Line '--cache-dir, prebuilt' (CacheSupport $script:MSExe)
-Line '--cache-dir, patched'  (CacheSupport $script:MSExePatched)
+Line '--cache-dir/--cache-disk, prebuilt' (CacheSupport $script:MSExe 'prebuilt')
+Line '--cache-dir, 28092'  (CacheSupport $script:MSExePatched '28092')
+Line '--cache-disk, 32303' $(if (Test-Path $script:MSExe32303) { CacheSupport $script:MSExe32303 '32303' } else { 'absent' })
 # Name the binary serve.ps1 will actually pick when the caller says nothing, and say what BUILD it
 # is: the 'build pin' line above describes the prebuilt release track, which is no longer what a
 # default boot runs, and a report that implies otherwise is the same class of lie as a PASS row for
 # a context that never booted.
-$defExe = $script:MSExe
-if (Test-Path $script:MSExePatched) { $defExe = $script:MSExePatched }
+$defExe = $script:MSExe32303   # serve.ps1's default track
+if (-not (Test-Path $defExe)) { $defExe = $script:MSExePatched }
 $defParent = Split-Path -Parent $defExe
 Line 'default binary' $(if ($defParent) { Split-Path -Leaf $defParent } else { 'cwd' })
 Line 'default build'  (((Get-MSNative -Exe $defExe -Arguments @('--version')) | Select-Object -Last 1) -replace '^\s+', '')
@@ -121,21 +125,22 @@ if (Test-Path $script:MSExePatched) {
 } else {
     Line 'patched build' ('absent ({0}) - the disk tier needs it' -f $script:MSExePatched)
 }
-Line 'cache dir' ($script:MSCacheDir + '\<profile>')
-Line 'cache cap' ('{0} MiB ({1:N1} GiB) per profile' -f $script:MSCacheMaxMiB, ($script:MSCacheMaxMiB / 1024))
+Line 'cache dir' ($script:MSCacheDir + '\<identity>')
+Line 'cache cap' ('{0} MiB ({1:N1} GiB) per identity dir' -f $script:MSCacheMaxMiB, ($script:MSCacheMaxMiB / 1024))
 if (Test-Path $script:MSCacheDir) {
-    # Per-profile subdirectories, because entries are keyed on n_ctx/batch/ubatch: a shared
-    # directory means switching profile DELETES the other profile's entries at startup (seen live -
-    # five entries, 38 GiB, removed twelve seconds into a q3 boot that followed a q3l boot).
+    # One subdirectory per identity. 28092 uses *.bin; 32303 uses *.cache. Check both.
     Get-ChildItem $script:MSCacheDir -Directory -ErrorAction SilentlyContinue | ForEach-Object {
-        $b = @(Get-ChildItem $_.FullName -Filter '*.bin' -ErrorAction SilentlyContinue)
-        $g = [math]::Round(((($b | Measure-Object -Property Length -Sum).Sum) / 1GB), 2)
-        Line ('  ' + $_.Name) ('{0} entries, {1} GiB' -f $b.Count, $g)
+        $bin28092 = @(Get-ChildItem $_.FullName -Filter '*.bin' -ErrorAction SilentlyContinue)
+        $cache32303 = @(Get-ChildItem $_.FullName -Filter '*.cache' -ErrorAction SilentlyContinue)
+        $total = $bin28092.Count + $cache32303.Count
+        $g = [math]::Round(((($bin28092 | Measure-Object -Property Length -Sum).Sum + ($cache32303 | Measure-Object -Property Length -Sum).Sum) / 1GB), 2)
+        Line ('  ' + $_.Name) ("{0} entries ({1} .bin + {2} .cache), {3} GiB" -f $total, $bin28092.Count, $cache32303.Count, $g)
     }
-    $orph = @(Get-ChildItem $script:MSCacheDir -Filter '*.bin' -File -ErrorAction SilentlyContinue)
-    if ($orph.Count) {
-        $og = [math]::Round(((($orph | Measure-Object -Property Length -Sum).Sum) / 1GB), 2)
-        Line '  top-level orphans' ('{0} entries, {1} GiB - pre-per-profile layout, safe to delete' -f $orph.Count, $og) 'warn'
+    $orphBin = @(Get-ChildItem $script:MSCacheDir -Filter '*.bin' -File -ErrorAction SilentlyContinue)
+    $orphCache = @(Get-ChildItem $script:MSCacheDir -Filter '*.cache' -File -ErrorAction SilentlyContinue)
+    if ($orphBin.Count -or $orphCache.Count) {
+        $og = [math]::Round(((($orphBin | Measure-Object -Property Length -Sum).Sum + ($orphCache | Measure-Object -Property Length -Sum).Sum) / 1GB), 2)
+        Line '  top-level orphans' ("{0} entries ({1} .bin + {2} .cache), {3} GiB - safe to delete" -f ($orphBin.Count + $orphCache.Count), $orphBin.Count, $orphCache.Count, $og) 'warn'
     }
 } else {
     Line 'entries on disk' 'dir not created yet (first cache-enabled boot makes it)'

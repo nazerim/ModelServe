@@ -5,8 +5,8 @@
   so ".\install-windows.ps1" is refused as "not digitally signed"; cmd.exe is not subject to
   ExecutionPolicy and -ExecutionPolicy Bypass sets Process scope, which outranks LocalMachine).
 
-      C:\ModelServe\..\win\install-windows.cmd                     # binaries + q3 + mmproj
-      ...\install-windows.cmd -Models all                          # all three quants (44 GB)
+      C:\ModelServe\..\win\install-windows.cmd                     # binaries + q5 + mmproj
+      ...\install-windows.cmd -Models all                          # both quants (about 37 GB)
       ...\install-windows.cmd -Models none                         # binaries only
       ...\install-windows.cmd -Firewall -Port 8000                 # needs elevation
       ...\install-windows.cmd -RegisterTask                        # start at logon (elevated)
@@ -22,14 +22,14 @@
   WHAT IT DELIBERATELY DOES NOT DO
     - install CUDA, Visual Studio, or any system package: the prebuilts are self-contained
     - copy models back, or delete the ext4 originals: the WSL setup stays the fallback, so
-      this is copy-only. Disk cost is ~14 GiB (q3+mmproj) or ~44 GiB (all).
+      this is copy-only. Disk cost is ~19 GiB (q5+mmproj) or ~36 GiB (all).
     - set power limits: that is install-power-limits.cmd's job (already done on this box)
     - trust WSL's measured ceilings: it prints them as unverified starting points
 #>
 [CmdletBinding()]
 param(
-    [string]$Models    = 'q3,mmproj',   # comma list: q3,q4s,q4,mmproj | all | none
-    [string]$SrcDir  = $(if ($env:WSL_MODELS) { $env:WSL_MODELS } else { '\\wsl.localhost\Ubuntu-26.04\home\naz\.models' }),
+    [string]$Models    = 'q5,mmproj',   # comma list: q5,q4,mmproj | all | none
+    [string]$SrcDir  = $(if ($env:WSL_MODELS) { $env:WSL_MODELS } else { '' }),   # else derived below from this script's path
     [string]$Port    = '8000',
     [switch]$Firewall,
     [switch]$RegisterTask,
@@ -67,11 +67,12 @@ foreach ($d in @($script:MSRoot, $script:MSBin, $script:MSModels, $script:MSLogs
 $winLocal = Join-Path $script:MSRoot 'win'
 $here = (Resolve-Path $PSScriptRoot).Path.TrimEnd('\')
 if ($here -ne $winLocal) {
-    if ($DryRun) { Info "(would copy $here\*.ps1,*.cmd -> $winLocal)" }
+    if ($DryRun) { Info "(would copy $here\*.ps1,*.cmd,Launcher.cs -> $winLocal)" }
     else {
         if (-not (Test-Path $winLocal)) { New-Item -ItemType Directory -Force -Path $winLocal | Out-Null }
         Copy-Item (Join-Path $here '*.ps1')  $winLocal -Force
         Copy-Item (Join-Path $here '*.cmd')  $winLocal -Force
+        Copy-Item (Join-Path $here 'Launcher.cs') $winLocal -Force
         Info "deployed scripts -> $winLocal (use those copies from now on; the repo stays the source)"
     }
 } else {
@@ -135,13 +136,12 @@ foreach ($need in @('llama-server.exe', 'ggml-cuda.dll', 'cublasLt64_13.dll', 'c
 # ---- 3. models onto NTFS --------------------------------------------------
 Step 3 'models on NTFS'
 $pick = [ordered]@{
-    q3     = 'Qwen3.8-27B-UD-Q3_K_XL.gguf'
-    q4s    = 'Qwen3.8-27B-UD-Q4_K_S.gguf'
+    q5     = 'Qwen3.8-27B-UD-Q5_K_M.gguf'
     q4     = 'Qwen3.8-27B-UD-Q4_K_XL.gguf'
     mmproj = 'mmproj-F16.gguf'
 }
 # Split the comma list ourselves and validate each token: a [string[]] param + ValidateSet
-# rejects "q3,mmproj" as a single non-member when it arrives through cmd.exe, which is exactly
+# rejects "q5,mmproj" as a single non-member when it arrives through cmd.exe, which is exactly
 # how install-windows.cmd passes it through.
 $tokens = @($Models -split '[, ;]' | Where-Object { $_ } | ForEach-Object { $_.ToLower() })
 $bad = @($tokens | Where-Object { -not ($pick.Contains($_) -or @('all', 'none') -contains $_) })
@@ -153,8 +153,20 @@ if ($tokens -contains 'none') { $files = @() }
 elseif ($tokens -contains 'all') { $files = $pick.Values }
 else { $files = @($tokens | ForEach-Object { $pick[$_] } | Where-Object { $_ } | Select-Object -Unique) }
 
+# Default source: ~/.models of the WSL distro. From a \\wsl.localhost path that is this script's own
+# distro; from the deployed C:\ copy, ask the default distro for its name and $HOME.
+if (-not $SrcDir -and $PSScriptRoot -match '^(\\\\wsl(\.localhost|\$)\\[^\\]+\\home\\[^\\]+)\\') { $SrcDir = $Matches[1] + '\.models' }
+if (-not $SrcDir -and $files.Count -gt 0 -and (Get-Command wsl.exe -ErrorAction SilentlyContinue)) {
+    $wslId = @((& wsl.exe -e sh -c 'echo $WSL_DISTRO_NAME $HOME' 2>$null | Out-String).Trim() -split ' ')
+    if ($wslId.Count -eq 2 -and $wslId[1] -like '/home/*') { $SrcDir = '\\wsl.localhost\' + $wslId[0] + ($wslId[1] -replace '/', '\') + '\.models' }
+}
+
 if ($files.Count -eq 0) {
     Info "nothing to copy (-Models none) - pass -Model <path> to serve.ps1 if the GGUFs live elsewhere"
+} elseif (-not $SrcDir) {
+    Bad 'no source directory: this script is not running from a \\wsl.localhost path, so the WSL models dir is unknown'
+    Bad 'pass -SrcDir \\wsl.localhost\<Distro>\home\<user>\.models   (or set WSL_MODELS=...)'
+    exit 1
 } elseif (-not (Test-Path $SrcDir)) {
     Bad "source not found: $SrcDir"
     Bad "distros visible right now:"
@@ -264,9 +276,9 @@ if ($devLines -match "CUDA0:.*$([regex]::Escape($script:MSCuda0MustContain))") {
 
 Write-Host ""
 Write-Host "next steps:" -ForegroundColor Green
-Write-Host "  1. power limits are already applied by install-power-limits.cmd (150W / 250W) - check.cmd re-reads them"
+Write-Host "  1. power limits are already applied by install-power-limits.cmd (220 W (3080) / 275 W (5070 Ti)) - check.cmd re-reads them"
 Write-Host "  2. .\check.cmd                       # preflight: devices, TDR, sleep, key, rule"
-Write-Host "  3. .\start.cmd                       # boots q3 at the profile ceiling; re-measure it here"
+Write-Host "  3. .\start.cmd                       # boots q5 at the profile ceiling; re-measure it here"
 Write-Host "  4. from WSL:  win/probe-from-wsl.sh   # proves the network path + auth end to end"
 Write-Host ("  5. pi baseUrl for the Windows entries: http://{0}:{1}/v1" -f $(if ($addr) { $addr.IP } else { '<wsl-host-ip>' }), $Port)
 Write-Host "     (that IP is the WSL adapter address and CAN change across boots - probe-from-wsl.sh"

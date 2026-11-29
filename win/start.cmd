@@ -7,8 +7,9 @@ rem and -ExecutionPolicy Bypass sets the Process scope, which outranks LocalMach
 rem MachinePolicy > UserPolicy > Process > CurrentUser > LocalMachine). No policy is changed and
 rem nothing is loosened beyond this one process. Full reasoning: install-windows.cmd.
 rem
-rem   C:\ModelServe\win\start.cmd                        (q3, the default profile)
+rem   C:\ModelServe\win\start.cmd                        (q5, the default profile)
 rem   C:\ModelServe\win\start.cmd -Tier large          (163,840 ctx, most headroom)
+rem   C:\ModelServe\win\start.cmd q4                   (the q4 profile)
 rem   C:\ModelServe\win\start.cmd -P q4 -Tier medium
 rem   C:\ModelServe\win\start.cmd -Bind lan              (LAN adapter's IPv4; key + firewall rule)
 rem   C:\ModelServe\win\start.cmd -Bind all              (0.0.0.0: LAN + WSL + local; key + rule)
