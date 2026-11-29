@@ -20,7 +20,7 @@
 # Rails: both GPUs + caps before each boot; abort on any NEW nvlddmkm event; no ctx above the
 # certified 225,280; stop if an arm fails to boot twice.
 set -uo pipefail
-cd /home/naz/Projects/ModelServe || exit 1
+cd "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" || exit 1
 CTX=225280
 BASE_FLAGS="-lv 4 -ot blk.64.*=CUDA0 -ctkd q8_0 -ctvd q8_0"
 TSV=/tmp/batch512.tsv

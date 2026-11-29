@@ -15,7 +15,7 @@ lands exactly K units on CUDA0.
 """
 import os, re, struct, sys, collections
 
-PATH = sys.argv[1] if len(sys.argv) > 1 else "/home/naz/.models/Qwen3.8-27B-UD-Q3_K_XL.gguf"
+PATH = sys.argv[1] if len(sys.argv) > 1 else os.path.expanduser('~/.models/Qwen3.8-27B-UD-Q3_K_XL.gguf')
 CTX = int(os.environ.get("CTX", "229376"))
 CANDIDATES = os.environ.get("SPLITS", "17,8 18,7 45,21 46,20 47,19 48,18 49,17").split()
 KV = os.environ.get("KV", "q8_0")          # -ctk/-ctv

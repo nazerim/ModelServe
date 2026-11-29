@@ -18,7 +18,7 @@
 # -lv 4 is in every EXTRA here on purpose: at the default verbosity=3 llama.cpp omits the
 # per-device allocation lines, and those are the only evidence of WHERE the memory went.
 set -uo pipefail
-cd /home/naz/Projects/ModelServe || exit 1
+cd "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" || exit 1
 OT='blk.64.*=CUDA0'; Q8='-ctkd q8_0 -ctvd q8_0'
 
 rail() {

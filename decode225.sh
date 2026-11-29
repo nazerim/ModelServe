@@ -10,7 +10,7 @@
 # Uses win/wsl-harness.sh primitives (win_launch / wait_ready / stop_win) rather than re-implement
 # ing them — the interop-wait trap is already documented and solved there.
 set -uo pipefail
-ROOT=/home/naz/Projects/ModelServe
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$ROOT/win/wsl-harness.sh" || exit 1
 cd "$ROOT" || exit 1
 export MODEL=qwen3.8-27b-l

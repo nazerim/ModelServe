@@ -9,7 +9,7 @@
 # -NoCacheDir removes the disk tier; ROUNDS=1 removes the in-process prefix reuse, so each boot
 # yields exactly one cold pp measurement of a ~31K-token prompt. Two boots per arm, interleaved.
 set -uo pipefail
-cd /home/naz/Projects/ModelServe || exit 1
+cd "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" || exit 1
 BASE_FLAGS="-lv 4 -ot blk.64.*=CUDA0 -ctkd q8_0 -ctvd q8_0 -NoCacheDir"
 PS=/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe
 nvcnt() { powershell.exe -NoProfile -Command "(Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='nvlddmkm'} -MaxEvents 200 -ErrorAction SilentlyContinue | Measure-Object).Count" 2>/dev/null | tr -d '\0' | tr -d '[:space:]'; }

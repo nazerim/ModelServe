@@ -599,7 +599,7 @@ that does not also rewrite the task.
 If the `win\` folder isn't there yet, copy it out of WSL first (elevated PowerShell):
 
 ```powershell
-Copy-Item \\wsl.localhost\Ubuntu-26.04\home\naz\Projects\ModelServe\win\* C:\ProgramData\ModelServe\win\ -Force
+Copy-Item \\wsl.localhost\DISTRO\home\USER\Projects\ModelServe\win\* C:\ProgramData\ModelServe\win\ -Force
 ```
 
 The task this registers also carries `-ExecutionPolicy Bypass`, so AllSigned never breaks the

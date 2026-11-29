@@ -18,7 +18,7 @@
 # Rails: caps + both GPUs before each boot; ABORT immediately on any NEW nvlddmkm event or two
 # consecutive boot failures. No escalation of ctx beyond 225,280 anywhere in this file.
 set -uo pipefail
-cd /home/naz/Projects/ModelServe || exit 1
+cd "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" || exit 1
 EXTRAARGS="-lv 4 -ot blk.64.*=CUDA0 -ctkd q8_0 -ctvd q8_0"
 TSV=/tmp/edge5.tsv
 nvcnt() { powershell.exe -NoProfile -Command "(Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='nvlddmkm'} -MaxEvents 200 -ErrorAction SilentlyContinue | Measure-Object).Count" 2>/dev/null | tr -d '\0' | tr -d '[:space:]'; }

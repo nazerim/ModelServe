@@ -4,7 +4,7 @@
 # as opposed to the experiment harness proving a command line works.
 #   ./profile-cert.sh q4s
 set -uo pipefail
-cd /home/naz/Projects/ModelServe
+cd "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 P="${1:?usage: profile-cert.sh <profile>}"
 CTXW="${2:-}"                      # optional -Ctx (still honours the profile ceiling if empty)
 read -r -a XTRA <<<"${EXTRA:-}"    # extra serve.ps1 args, e.g. EXTRA="-Ubatch 128"

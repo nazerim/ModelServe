@@ -12,7 +12,7 @@ rem `cd /d C:\` first, because cmd.exe cannot operate with a UNC/WSL working dir
 rem then invokes the script by its full %~dp0 path. It copies the scripts onto NTFS as its
 rem first real step, so later runs (and the scheduled task) never depend on a distro being up.
 rem
-rem   \\wsl.localhost\Ubuntu-26.04\home\naz\Projects\ModelServe\win\install-windows.cmd
+rem   \\wsl.localhost\DISTRO\home\USER\Projects\ModelServe\win\install-windows.cmd
 rem   C:\ModelServe\win\install-windows.cmd                     (after the first run)
 rem
 rem Pass-through:  -Models q3,mmproj | all | none   -Firewall -Port 8000   -RegisterTask

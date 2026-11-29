@@ -24,7 +24,7 @@
 # Drives win/stability-from-wsl.sh (N identical boots, margin sampled UNDER load, desktop
 # baseline captured per boot, verdict per round) rather than a bespoke loop.
 set -uo pipefail
-cd /home/naz/Projects/ModelServe || exit 1
+cd "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" || exit 1
 OT='blk.64.*=CUDA0'
 Q8='-ctkd q8_0 -ctvd q8_0'
 
