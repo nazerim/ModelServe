@@ -14,7 +14,9 @@ Last updated 2026-12-05 evening. Nothing is running. Details: `PROFILES.md` (sta
   (embedded build-info still `c58ede37c`): rebuild before using or installing it.
 - Repo branch `qwen4-windows` (public repo). Pushes are squashed; full local history on `qwen4-windows-history*`.
   `main` unchanged; `qwen4-watchdog-wip` parked, local only. `opencode.json` is deliberately untracked.
-- llama.cpp is published on the public fork `nazerim/llama.cpp-disk-cache`, branch `qwen4-kvstream`.
+- Pushed 2026-12-05 evening (user asked): repo `qwen4-windows` (squash `9ed9f82` + this note) and the public fork
+  `nazerim/llama.cpp-disk-cache` branch `qwen4-kvstream` = `03a7db60b` (includes the not-installed work).
+  Unsquashed repo history: local `qwen4-windows-history-1205`.
 
 ## Usable profiles (all experts in VRAM, f16 K/V; commands in PROFILES.md)
 | Profile | Near-full prompt: prefill / decode t/s | Decode by depth on real context | Min free MiB |
