@@ -3,6 +3,9 @@
 #   -Mode Monitor   watch only (add -Arm to really stop on a breach)
 #   -Mode Rung      stop, start at -Ctx [-Split] [-OvTensor], idle, 2+2 smoke, stop
 #   -Mode Long      as Rung, then one near-capacity prompt (-FillPct) with 3 needles; server always stopped at end
+#   -Mode Long -Depth  instead: prefill/decode vs depth on real text (extract-context.py fills
+#                   -DepthDir with chunk-*.txt); one growing /completion prompt, steps of
+#                   -StepTokens up to -MaxDepth; per-step JSON lines in results\<run>.depth.jsonl
 #   -Mode Restore   start the baseline: 32K, default split, 0.0.0.0, API key from User env
 param(
     [ValidateSet('Monitor','Rung','Restore','Long')][string]$Mode = 'Monitor',
@@ -11,9 +14,16 @@ param(
     [int]$Seconds = 15, [switch]$Arm, [string]$Smi = 'nvidia-smi.exe',
     # forwarded to start.ps1: Kv/KvV allowlist f16|bf16|q8_0|q4_0|q4_1, Ubatch 0=unset (1..65536)
     [string]$Kv, [string]$KvV, [int]$Ubatch = 0,
+    # MTP opt-in forwarded to start.ps1 (none = today's exact argv; draft-mtp forces the
+    # qdc disk cache OFF in serve.ps1 - untested restore path). -SpecNMax only with draft-mtp.
+    [ValidateSet('none','draft-mtp')][string]$SpecType = 'none', [ValidateRange(1,8)][int]$SpecNMax = 2,
+    [switch]$BackendSampling,   # adds -bs
     # llama.cpp env args (LLAMA_ARG_*), -1/off = unset; removed first so nothing leaks in from the parent
     [ValidateRange(-1,2147483647)][int]$Ncmoe = -1, [ValidateRange(-1,2147483647)][int]$MoeCacheMib = -1,
-    [switch]$NoKvOffload, [ValidateRange(50,99)][int]$FillPct = 95
+    [switch]$NoKvOffload, [ValidateRange(50,99)][int]$FillPct = 95,
+    # Long only: -Depth replaces the synthetic needle probe with the real-text depth ladder
+    [switch]$Depth, [string]$DepthDir = 'C:\ModelServe\qwen4-test-scratch\depth-ctx',
+    [int]$StepTokens = 131072, [int]$MaxDepth = 917504, [int]$OutTokens = 3000
 )
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Net.Http
@@ -64,9 +74,15 @@ function Test-Sample {
     return $null
 }
 
+# -Immediate on EVERY ladder stop: the qdc CTRL_BREAK flush window must never delay a
+# measured run (armed backstop and HALT paths must kill NOW), and end-of-run stops stay
+# timing-neutral - Long prompts are uniquely salted, so there is nothing worth saving.
+# Normal operator stops (stop.cmd without -Immediate) still get the graceful flush, and an
+# in-flight flush window is INTERRUPTED by -Immediate (flush-abort event; the holder kills
+# under its own lock), so the backstop is never locked out of a live server.
 function Invoke-Stop {
     for ($i = 1; $i -le 3; $i++) {
-        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$q4\win\stop.ps1" *> (Join-Path $out "$run.stop.log")
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$q4\win\stop.ps1" -Immediate *> (Join-Path $out "$run.stop.log")
         if ($LASTEXITCODE -eq 0) { return }
         Start-Sleep -Seconds 5
     }
@@ -133,6 +149,27 @@ function Get-Http([string]$url, $body, [int]$timeoutSec, [switch]$Watch, [switch
     try { return $s | ConvertFrom-Json } catch { return $s }
 }
 
+# Generic GET returning parsed JSON ($null on failure) - used by -Depth for /props, whose
+# default_generation_settings.n_ctx equals n_ctx_slot without needing INFO logs. -Watch polls
+# telemetry while waiting (like Get-Http) and leaves the abort reason in $script:httpAbort,
+# so the caller can tell an abort from a plain failure.
+function Get-Props([switch]$Watch) {
+    $script:httpAbort = $null
+    try {
+        $c = New-Object System.Net.Http.HttpClient
+        $c.Timeout = [TimeSpan]::FromSeconds(30)
+        $t = $c.GetAsync('http://127.0.0.1:8001/props')
+        while (-not $t.IsCompleted) {
+            if ($Watch) { $script:httpAbort = Test-Sample; if ($script:httpAbort) { return $null } }
+            Start-Sleep -Milliseconds 200
+        }
+        if ($t.IsFaulted -or $t.IsCanceled -or -not $t.Result.IsSuccessStatusCode) { return $null }
+        $s = $t.Result.Content.ReadAsStringAsync().Result
+        if ($Watch) { $script:httpAbort = Test-Sample; if ($script:httpAbort) { return $null } }
+        return $s | ConvertFrom-Json
+    } catch { return $null }
+}
+
 # Chat body as raw text; $content must already be a JSON-quoted string (ConvertTo-JsonText).
 # The long prompt is MBs; ConvertTo-Json on it in PS 5.1 is slow and has a string length limit.
 function New-ChatBody([string]$content, [int]$maxTok, [bool]$cache) {
@@ -141,14 +178,18 @@ function New-ChatBody([string]$content, [int]$maxTok, [bool]$cache) {
            ',"chat_template_kwargs":{"reasoning_effort":"off","enable_thinking":false}}'
 }
 
-# JSON string literal for our payloads, whose metacharacters are only \, " and newlines
-# (filler alphabet is letters/digits/space/hyphen/period). Escape exactly those - NOT
-# regex::Escape, which emits invalid '\ ' sequences, and NOT raw newlines, which the
-# server's strict JSON parser rejects.
-function ConvertTo-JsonText([string]$s) {
+# JSON string-literal body without the surrounding quotes: escapes only the characters our
+# corpora can hold (\, ", CR/LF, TAB - the extractor strips the other controls, the fillers use
+# none of them). Escape exactly those - NOT regex::Escape, which emits invalid '\ ' sequences,
+# and NOT raw newlines, which the server's strict JSON parser rejects. Concat-safe: escaping the
+# pieces of a text and concatenating equals escaping the whole (the depth prompt escapes each
+# char once via StringBuilder; only a CR directly followed by an LF at a piece boundary, which
+# our LF-only corpora never have, would split). Quoted form for one-shot payloads:
+function ConvertTo-JsonEsc([string]$s) {
     $s = $s.Replace('\','\\').Replace('"','\"')
-    return '"' + $s.Replace("`r`n",'\n').Replace("`r",'\n').Replace("`n",'\n').Replace("`t",'\t') + '"'
+    return $s.Replace("`r`n",'\n').Replace("`r",'\n').Replace("`n",'\n').Replace("`t",'\t')
 }
+function ConvertTo-JsonText([string]$s) { return '"' + (ConvertTo-JsonEsc $s) + '"' }
 
 # Number of tokens a text maps to (b12973 /tokenize contract, verified in tools/server/
 # server-context.cpp post_tokenize): POST {"content":...} (add_special=false default, so no
@@ -257,6 +298,109 @@ function Invoke-LongProbe([bool]$truncate) {
     return $null
 }
 
+# Depth ladder (-Mode Long -Depth): one growing token-id prompt POSTed to /completion with
+# cache_prompt, measuring prefill AND decode at increasing depth on real text (chunks from
+# extract-context.py in -DepthDir). Steps at k*-StepTokens, -MaxDepth last. Each chunk is
+# tokenized once via /tokenize and the prompt is the exact id list - the server uses a numeric
+# array prompt verbatim (server-common.cpp tokenize_input_subprompt: json_is_array_of_numbers ->
+# ids as given, no re-tokenize, no BOS), so replay is exact, the last chunk is cut BY IDS to
+# the target, and no multi-MB text ever needs JSON escaping. Next prompt = previous ids + the
+# ids the server returned + new chunk ids, so the slot cache is reused.
+# Contracts verified in source: return_tokens (server-schema.cpp:36) -> generated ids are
+# collected (server-context.cpp:2183) and sent as res.tokens (server-context.cpp:2462,
+# server-task.cpp:337); response_fields (server-task.cpp:355) keeps only
+# tokens/timings/tokens_predicted/truncated/stop_type; timings keys in server-common.cpp:149-161.
+# DEPTH-CACHE-MISS: prompt_n > ids added since the previous request + 1024. DEPTH-DEPTH-OFF:
+# prompt_n+cache_n deviates from the ids sent by >2%. Also DEPTH-TRUNCATED,
+# DEPTH-OUTPUT-INCOMPLETE (predicted_n != OutTokens or stop_type != limit), DEPTH-IDS-MISMATCH
+# (returned ids != predicted_n), DEPTH-NO-CHUNKS, HTTP/parse/abort. No prompt or generated text
+# is ever written to results, files or console - ids counts and measurements only.
+$script:depthRows = $null; $script:depthMax = 0
+function Get-TokenIds([string]$text) {
+    # id array from /tokenize (same contract as Get-Tokens), parsed from raw text WITHOUT
+    # ConvertFrom-Json on the big array. $null on failure; $script:httpAbort carries an abort.
+    # Corpus chunks are ~40 KB - one request, under Get-Tokens' 200 KB sub-chunk limit.
+    $r = Get-Http 'http://127.0.0.1:8001/tokenize' ('{"content":' + (ConvertTo-JsonText $text) + '}') 30 -Watch -Raw
+    if (-not $r) { return $null }
+    $i0 = $r.IndexOf('[')
+    $i1 = $r.IndexOf(']', $i0 + 1)
+    if ($i0 -lt 0 -or $i1 -le $i0) { return $null }
+    $b = $r.Substring($i0 + 1, $i1 - $i0 - 1).Replace(' ', '').Trim()
+    if ($b -eq '') { return @() }
+    return [int[]]$b.Split(',')
+}
+function Invoke-DepthLadder {
+    $depthJsonl = Join-Path $out "$run.depth.jsonl"
+    $files = @(Get-ChildItem -LiteralPath $DepthDir -Filter 'chunk-*.txt' -File | Sort-Object Name)
+    $chunks = @($files | ForEach-Object { [System.IO.File]::ReadAllText($_.FullName, [Text.Encoding]::UTF8) })
+    $targets = @()
+    for ($t = $StepTokens; $t -lt $MaxDepth; $t += $StepTokens) { $targets += $t }
+    $targets += $MaxDepth
+    $ids = @(); $pending = @(); $carry = @()          # ids: prompt, returned-awaiting-append, chunk remainder
+    $chunkIdCache = @{}; $ci = 0; $prevSent = 0; $steps = @()
+    for ($k = 1; $k -le $targets.Count; $k++) {
+        $target = $targets[$k - 1]
+        $script:phase = "d$k"; $script:depthMax = $k
+        if ($pending.Count) { $ids += $pending; $pending = @() }   # generated ids grow the prompt
+        while ($ids.Count -lt $target) {
+            if (-not $carry.Count) {
+                if ($ci -ge $chunks.Count) { break }
+                if (-not $chunkIdCache.ContainsKey($ci)) {
+                    $a = Get-TokenIds $chunks[$ci]
+                    if ($script:httpAbort) { return $script:httpAbort }
+                    if ($null -eq $a) { return "DEPTH-TOKENIZE-FAILED chunk=$ci" }
+                    $chunkIdCache[$ci] = $a
+                }
+                $carry = $chunkIdCache[$ci]; $ci++
+            }
+            $need = $target - $ids.Count
+            if ($carry.Count -le $need) { $ids += $carry; $carry = @() }
+            else { $ids += $carry[0..($need - 1)]; $carry = $carry[$need..($carry.Count - 1)] }   # cut by ids
+        }
+        $intended = $ids.Count
+        if ($intended -lt 0.97 * $target) { return "DEPTH-NO-CHUNKS step=$k have=$intended target=$target" }
+        if ($intended + $OutTokens + 256 -gt $Ctx) { return "DEPTH-CTX-OVERFLOW step=$k have=$intended ctx=$Ctx" }
+        $body = '{"prompt":[' + ($ids -join ',') + '],"n_predict":' + $OutTokens + ',"temperature":0,' +
+                '"return_tokens":true,"cache_prompt":true,"ignore_eos":true,"stream":false,' +
+                '"response_fields":["tokens","timings","tokens_predicted","truncated","stop_type"]}'
+        $t0 = Get-Date
+        $r = Get-Http 'http://127.0.0.1:8001/completion' $body 7200 -Watch -Raw
+        $elapsed = [Math]::Round(((Get-Date) - $t0).TotalSeconds, 1)
+        if (-not $r) { if ($script:httpAbort) { return $script:httpAbort }; return "DEPTH-HTTP-FAILED step=$k" }
+        $j = $null
+        try { $j = $r | ConvertFrom-Json } catch { }
+        if (-not $j) { return "DEPTH-BAD-JSON step=$k" }
+        $tn = [int]$j.timings.prompt_n; $cn = [int]$j.timings.cache_n; $pn = [int]$j.timings.predicted_n
+        if ($j.truncated) { return "DEPTH-TRUNCATED step=$k" }
+        # ignore_eos safety: with ignore_eos the step must fill n_predict (timings.predicted_n
+        # = tokens_predicted = stats.n_gen, server-context.cpp:2408 + server-common.cpp) and stop
+        # by that limit (STOP_TYPE_LIMIT, server-context.cpp:2238); generated_tokens is appended
+        # 1:1 with each counted token (:4915 -> :2184), so res.tokens count must equal predicted_n
+        # exactly (no off-by-one) - anything else is a fail, fail closed.
+        if ($pn -ne $OutTokens -or "$($j.stop_type)" -ne 'limit') { return "DEPTH-OUTPUT-INCOMPLETE step=$k n=$pn stop=$($j.stop_type)" }
+        $gc = @($j.tokens).Count
+        if ($gc -ne $pn) { return "DEPTH-IDS-MISMATCH step=$k ids=$gc predicted=$pn" }
+        $new = $intended - $prevSent
+        if ($tn -gt $new + 1024) { return "DEPTH-CACHE-MISS step=$k prompt_n=$tn new=$new" }
+        if ([Math]::Abs($tn + $cn - $intended) -gt 0.02 * $intended) { return "DEPTH-DEPTH-OFF step=$k intended=$intended prompt_n=$tn cache_n=$cn" }
+        $srow = [ordered]@{
+            step = $k; target = $target; intended = $intended; prompt_n = $tn; cache_n = $cn
+            prompt_per_second = $j.timings.prompt_per_second
+            predicted_n = $pn; predicted_per_second = $j.timings.predicted_per_second
+            min_ti5070 = $script:min["d$k.ti5070"]; min_r3080 = $script:min["d$k.r3080"]
+            elapsed = $elapsed
+        }
+        $line = ConvertTo-Json $srow -Compress
+        Add-Content -LiteralPath $depthJsonl -Value $line
+        Write-Host $line
+        $steps += $srow
+        $prevSent = $intended
+        $pending = @($j.tokens)   # next step: prompt + returned ids + new chunk ids
+    }
+    $script:depthRows = $steps
+    return $null
+}
+
 if ($Mode -eq 'Monitor') {
     $script:phase = 'monitor'
     $why = Watch-For $Seconds
@@ -287,15 +431,33 @@ if ($Mode -eq 'Restore') {
 # ---- Rung / Long ------------------------------------------------------------
 Remove-Item Env:QWEN4_API_KEY -ErrorAction SilentlyContinue
 $env:LLAMA_ARG_FIT = 'off'
-$env:LLAMA_ARG_LOG_VERBOSITY = '4'
+if ($Mode -eq 'Long' -and $Depth) {
+    # Depth keeps DEFAULT log verbosity: it greps nothing from the server log (slot comes from
+    # /props, the --cache-disk marker is a WRN, visible at any level). Default thold is 3
+    # (LOG_DEFAULT_LLAMA, common/log.cpp:17,32) and SRV_INF maps to 4 (common_log_get_
+    # verbosity, log.cpp:548-563), so INFO lines - including any prompt-adjacent debug - are
+    # not printed at all; prompt/generation text is only ever in DBG/TRC (5) or in commented-
+    # out code (server-context.cpp:5377). Rung/Long-probe keep 4 for their log greps.
+    Remove-Item Env:LLAMA_ARG_LOG_VERBOSITY -ErrorAction SilentlyContinue
+} else {
+    $env:LLAMA_ARG_LOG_VERBOSITY = '4'
+}
 Remove-Item Env:LLAMA_ARG_N_CPU_MOE, Env:LLAMA_ARG_MOE_CACHE_MIB, Env:LLAMA_ARG_KV_OFFLOAD -ErrorAction SilentlyContinue
 if ($Ncmoe -ge 0) { $env:LLAMA_ARG_N_CPU_MOE = "$Ncmoe" }
 if ($MoeCacheMib -ge 0) { $env:LLAMA_ARG_MOE_CACHE_MIB = "$MoeCacheMib" }
 if ($NoKvOffload) { $env:LLAMA_ARG_KV_OFFLOAD = '0' }
 if ($Mode -eq 'Long') {
-    # max_tokens plus margin comes off the fill target; refuse settings that could not pass 85%
-    $target = [Math]::Floor($Ctx * $FillPct / 100) - 2600
-    if ($target -lt 0.87 * $Ctx) { "refusing: FillPct/Ctx too small for a Long run (target=$target ctx=$Ctx)"; exit 2 }
+    if ($Depth) {
+        if ($StepTokens -lt 4096 -or $StepTokens -gt $MaxDepth) { "refusing: need 4096 <= StepTokens <= MaxDepth ($StepTokens/$MaxDepth)"; exit 2 }
+        if ($MaxDepth + $OutTokens + 256 -gt $Ctx) { "refusing: MaxDepth+OutTokens+256 = $($MaxDepth+$OutTokens+256) > Ctx $Ctx"; exit 2 }
+        if (-not (Test-Path -LiteralPath $DepthDir) -or -not @(Get-ChildItem -LiteralPath $DepthDir -Filter 'chunk-*.txt' -File).Count) {
+            "refusing: no chunk-*.txt in $DepthDir (run extract-context.py first)"; exit 2
+        }
+    } else {
+        # max_tokens plus margin comes off the fill target; refuse settings that could not pass 85%
+        $target = [Math]::Floor($Ctx * $FillPct / 100) - 2600
+        if ($target -lt 0.87 * $Ctx) { "refusing: FillPct/Ctx too small for a Long run (target=$target ctx=$Ctx)"; exit 2 }
+    }
 }
 $since = Get-Date; $smoke = $null; $slot = $null; $loadSec = $null; $why = $null
 try {
@@ -309,21 +471,48 @@ try {
         if ($Kv) { $startArgs += @('-Kv',$Kv) }
         if ($KvV) { $startArgs += @('-KvV',$KvV) }
         if ($Ubatch -gt 0) { $startArgs += @('-Ubatch',"$Ubatch") }
+        if ($SpecType -ne 'none') { $startArgs += @('-SpecType',"$SpecType",'-SpecNMax',"$SpecNMax") }
+        if ($BackendSampling) { $startArgs += '-BackendSampling' }
+        if ($Mode -eq 'Long' -and $Depth) { $startArgs += '-NoCacheDisk' }   # no qdc disk cache: never touch it with real text
         $script:phase = 'load'; $t0 = Get-Date
         $why = Start-Watched $startArgs
         $loadSec = [int]((Get-Date) - $t0).TotalSeconds
     }
     if (-not $why) {
-        $m = Select-String -LiteralPath "$q4\logs\server.err.log" -Pattern 'n_ctx_slot = (\d+)' | Select-Object -First 1
-        if ($m) { $slot = [int]$m.Matches[0].Groups[1].Value }
-        if ($slot -ne $Ctx) { $why = "CTX-MISMATCH n_ctx_slot=$slot" }
+        if ($Mode -eq 'Long' -and $Depth) {
+            # default verbosity logs no n_ctx_slot INFO; /props serves the same value
+            # (server-context.cpp get_res_props: default_generation_settings.n_ctx = meta.slot_n_ctx,
+            # and server-context.cpp:5281 shows slot_n_ctx == n_ctx_slot()).
+            $pr = Get-Props -Watch
+            if (-not $pr) {
+                $why = $(if ($script:httpAbort) { $script:httpAbort } else { 'DEPTH-PROPS-FAILED' })
+            } else {
+                $slot = [int]$pr.default_generation_settings.n_ctx
+                if ($slot -ne $Ctx) { $why = "CTX-MISMATCH props.n_ctx=$slot" }
+            }
+        } else {
+            $m = Select-String -LiteralPath "$q4\logs\server.err.log" -Pattern 'n_ctx_slot = (\d+)' | Select-Object -First 1
+            if ($m) { $slot = [int]$m.Matches[0].Groups[1].Value }
+            if ($slot -ne $Ctx) { $why = "CTX-MISMATCH n_ctx_slot=$slot" }
+        }
+    }
+    if (-not $why -and $Mode -eq 'Long' -and $Depth) {
+        # -NoCacheDisk must really have reached the server: start.ps1 rotates server.err.log every
+        # boot, so any --cache-disk WRN here is from THIS start (fail closed, before any text).
+        if (Test-Path -LiteralPath "$q4\logs\server.err.log") {
+            $cd = @(Select-String -LiteralPath "$q4\logs\server.err.log" -Pattern '--cache-disk')
+            if ($cd.Count) { $why = 'DEPTH-CACHEDISK-ENABLED' }
+        } else { $why = 'DEPTH-NO-SERVER-LOG' }
     }
     if (-not $why) { $script:phase = 'idle'; $why = Watch-For 20 }
     if (-not $why) {
         $script:phase = 'smoke'; $smoke = Invoke-Smoke
         if ($smoke.abort) { $why = $smoke.abort } elseif ($smoke.answer -notmatch '\b4\b') { $why = 'SMOKE-WRONG-ANSWER' }
     }
-    if (-not $why -and $Mode -eq 'Long') {
+    if (-not $why -and $Mode -eq 'Long' -and $Depth) {
+        $why = Invoke-DepthLadder
+    }
+    if (-not $why -and $Mode -eq 'Long' -and -not $Depth) {
         # calibration uses /tokenize on the idle server, monitored like every other request
         $script:phase = 'calibrate'
         if ($target -gt 0) {
@@ -333,7 +522,7 @@ try {
             else { $script:long.jsonContent = ConvertTo-JsonText $script:long.raw }
         }
     }
-    if (-not $why -and $Mode -eq 'Long') {
+    if (-not $why -and $Mode -eq 'Long' -and -not $Depth) {
         $script:phase = 'long'
         $n = $script:long.calibrated; $pct = 100 * $n / $Ctx
         # the prompt starts out of the slot window only in a deliberate truncation probe
@@ -359,30 +548,46 @@ try {
     try { Invoke-Stop } catch { $script:stopErr = $_.Exception.Message }   # Rung and Long always end with the server stopped
 }
 $stopLogFile = Join-Path $out "$run.stop.log"
-try {
-    if (Test-Path -LiteralPath "$q4\logs\server.err.log") { Copy-Item "$q4\logs\server.err.log" (Join-Path $out "$run.server.err.log") }
-} catch { }   # a failed log copy must NOT prevent writing the summary row
+if (-not ($Mode -eq 'Long' -and $Depth)) {
+    try {
+        if (Test-Path -LiteralPath "$q4\logs\server.err.log") { Copy-Item "$q4\logs\server.err.log" (Join-Path $out "$run.server.err.log") }
+    } catch { }   # a failed log copy must NOT prevent writing the summary row
+}   # Depth: never persist server.err.log (it is a raw request/response surface)
 $events = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; StartTime = $since; ProviderName = 'nvlddmkm','Display' } -ErrorAction SilentlyContinue)
+$specId = $(if ($SpecType -eq 'none') { 'off' } else { 'draft-mtp:n' + $SpecNMax })
+if ($BackendSampling) { $specId += '+bs' }   # same SPEC= shape as the serve boot record
 $row = [ordered]@{
     run = $run; layout = $Label; ctx = $Ctx; split = "$Split"; ot = "$OvTensor"
     kv = "$Kv"; kvv = "$KvV"; ubatch = $Ubatch; ncmoe = $Ncmoe; moeCacheMib = $MoeCacheMib; noKvOffload = [bool]$NoKvOffload
+    spec = $specId
     result = $(if ($why) { $why } else { 'PASS' }); loadSec = $loadSec; slot = $slot; warns = $script:warns
     gpuEvents = $events.Count; answer = "$($smoke.answer)"
     promptTps = $smoke.timings.prompt_per_second; decodeTps = $smoke.timings.predicted_per_second
     stopError = "$($script:stopErr)"
 }
 if ($Mode -eq 'Long') {
-    $row.fillPct = $FillPct; $row.calibrated = $script:long.calibrated; $row.lines = $script:long.lines
-    $row.needle = ($script:long.n1, $script:long.n2, $script:long.n3 -join ' ')
-    if ($null -ne $script:long.promptN) {
-        $row.promptN = $script:long.promptN; $row.cacheN = $script:long.cacheN
-        $row.fillPctReal = [Math]::Round(100 * ($script:long.promptN + [int]$script:long.cacheN) / $Ctx, 1)
-        $row.longPromptTps = $script:long.promptTps; $row.longDecodeTps = $script:long.decodeTps
-        $row.needlesFound = $script:long.found; $row.finish = $script:long.finish
+    if ($Depth) {
+        $row.depthStep = $StepTokens; $row.depthMax = $MaxDepth; $row.depthOut = $OutTokens
+        $row.depthDir = $DepthDir
+        if ($script:depthRows) { $row.depth = $script:depthRows }   # measurements only, never text
+    } else {
+        $row.fillPct = $FillPct; $row.calibrated = $script:long.calibrated; $row.lines = $script:long.lines
+        $row.needle = ($script:long.n1, $script:long.n2, $script:long.n3 -join ' ')
+        if ($null -ne $script:long.promptN) {
+            $row.promptN = $script:long.promptN; $row.cacheN = $script:long.cacheN
+            $row.fillPctReal = [Math]::Round(100 * ($script:long.promptN + [int]$script:long.cacheN) / $Ctx, 1)
+            $row.longPromptTps = $script:long.promptTps; $row.longDecodeTps = $script:long.decodeTps
+            $row.needlesFound = $script:long.found; $row.finish = $script:long.finish
+        }
+        if ($script:long.graphSplits) { $row.graphSplits = $script:long.graphSplits }
     }
-    if ($script:long.graphSplits) { $row.graphSplits = $script:long.graphSplits }
 }
-foreach ($ph in 'before','load','idle','smoke','calibrate','long') { foreach ($k in 'ti5070','r3080') { $row["${ph}_$k"] = $script:min["$ph.$k"] } }
+$phases = @('before','load','idle','smoke')
+if ($Mode -eq 'Long') {
+    if ($Depth) { if ($script:depthMax) { $phases += (1..$script:depthMax | ForEach-Object { "d$_" }) } }
+    else { $phases += 'calibrate','long' }
+}
+foreach ($ph in $phases) { foreach ($k in 'ti5070','r3080') { $row["${ph}_$k"] = $script:min["$ph.$k"] } }
 if ($script:stopErr) { $why = "STOP-FAILED (run result: $($row.result))"; $row.result = $why }   # never a clean PASS
 $json = $row | ConvertTo-Json -Compress
 Add-Content -LiteralPath (Join-Path $out 'summary.jsonl') -Value $json

@@ -6,8 +6,6 @@ measured results.
 
 ## Ladder safety and measurements
 
-- [ ] Review and validate the additive ladder-safety checks. They must not
-  execute a ladder until the prerequisites below are implemented and tested.
 - [ ] Integrate a fail-closed, independently monitored per-GPU watchdog before
   the suspended server is resumed. Abort on lost or stale telemetry and below
   400 MiB free; record the 512 MiB target and any misses.
@@ -48,11 +46,10 @@ measured results.
 - [ ] Near-capacity prompt at 192K with `-Split 18,24`; then consider `-Kv q8_0` for 256K.
 - The guarded watchdog is parked on branch `qwen4-watchdog-wip` (unfinished, not deployed).
 
-## After the 2026-12-05 overnight run (see PROFILES.md)
+## Open after 2026-12-05 (details in HANDOVER.md)
 
-- [ ] Review the llama.cpp branch `qwen4-kvstream` in `C:\ModelServe\qwen4-build\src` (commits a7d267c0a,
-  543a6109d, 4f7b45dbf; local only) before any push.
-- [ ] Clean stop for the qdc build so the shutdown disk-cache save runs.
-- [ ] KV streaming for quantized K/V (selected rows via `kv_rows`; decode first).
-- [ ] KV streaming at 512K/1M needs incremental staging instead of whole-cache copies.
-- [ ] Repeat-run, multi-turn and daytime-desktop headroom checks before making a long profile default.
+- [x] Clean stop with shutdown disk-cache save; f16 KV streaming and compact indexer to 1M, all experts on GPU.
+- [ ] A1 acceptance (selected-row decode, q8/q4): decode perplexity, VEC trace, edit/restore, long run, install.
+- [ ] 896K profile: restore >= 512 MiB on the 5070 Ti.
+- [ ] Quantized K/V streaming (A2); MTP verify cost under streaming.
+- [ ] Repeat-run, multi-turn and stability checks before making a long profile default.

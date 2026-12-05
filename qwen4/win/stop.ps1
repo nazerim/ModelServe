@@ -2,6 +2,9 @@
   qwen4/win/stop.ps1  -  stop ONLY the qwen4 server this tree started. Identity-gated.
 
       stop.cmd                # stop the verified server, then its wrapper
+                              # (qdc track: one bounded CTRL_BREAK flush first - README)
+      stop.cmd -Immediate     # skip the flush window; also interrupts an in-flight
+                              # graceful flush (its holder then kills under its own lock)
       stop.cmd -VerifyOnly    # report what is running, change nothing
 
   Review-enforced identity rules:
@@ -23,13 +26,27 @@
       Any ambiguity => refusal, wrapper NOT killed, no success claim, state stays.
     * Nothing outside the root is ever signalled; foreign processes are listed by
       pid + image path only (never their command lines).
-    * Hard-kill is used because this deployment never writes a disk cache: there is
-      nothing to flush. In-flight requests are lost; stated in README.md. The native
-      child additionally lives in a kill-on-close job held by Q4Launch.exe, so even a
+    * The kill is the universal backstop. On the DEFAULT track (b12973) there is no
+      disk cache, so nothing is flushed: verified hard-kill only, in-flight requests
+      lost (README). On the qdc track a normal stop FIRST sends ONE CTRL_BREAK (the
+      Q4Launch.exe stop verb - separate sender, dedicated hidden console, recipient
+      scope proven by identity re-check on a held handle) and waits a bounded window
+      on the verified handle for the disk-cache shutdown save, then the SAME verified
+      kill pass runs (an exited server counts as stopped). The wait is interruptible:
+      a run_token-scoped flush-abort event lets a concurrent stop -Immediate end the
+      window and let THIS holder run the kill under its own lock (only the mutex
+      holder ever signals, so a second CTRL_BREAK is impossible; the lock-free state
+      read that names the event never decides what is touched). Reporting is
+      observation-only: CONFIRMED needs self-exit PLUS a save line appended to the
+      server log after the signal; a bare self-exit reports 'exited, save NOT
+      VERIFIED'; aborted/timeout/no-send report that; completion is claimed only by
+      the result line. -Immediate skips the flush for its own kill (start's failure
+      cleanup and the ladder's abort/HALT paths must kill now). The native child
+      additionally lives in a kill-on-close job held by Q4Launch.exe, so even a
       wrapper crash cannot orphan it.
 #>
 [CmdletBinding()]
-param([switch]$VerifyOnly)
+param([switch]$VerifyOnly, [switch]$Immediate)
 
 . (Join-Path $PSScriptRoot 'config.ps1')
 Initialize-Q4Deployment
@@ -79,7 +96,34 @@ if ($VerifyOnly) {
 
 # Shared with start.cmd: never interleave with a launch in progress. Taken BEFORE reading
 # any state: every fact below is sampled UNDER the lock.
-$lock = Enter-Q4Mutex -TimeoutMs 10000
+# A graceful stop can hold the lock for the whole flush window; an -Immediate stop (armed
+# ladder monitor, deliberate instant kill) must still reach the server within seconds. It
+# therefore retries the lock with bounded waits and, between retries, pokes the flush-abort
+# event named from a lock-free schema-validated state read. That read is used ONLY to name
+# the event - never to decide what is signalled or killed: the graceful holder wakes, runs
+# the verified kill pass itself under its own held lock, and this caller then performs the
+# ordinary verified teardown (server gone => clean confirmation). A second GRACEFUL stop
+# never pokes: it simply refuses on the held lock, so only one CTRL_BREAK can ever be sent.
+$lock = $null
+if ($Immediate) {
+    $tok0 = ''
+    $rd0 = Read-Q4State
+    if ($rd0.Status -eq 'ok') { $tok0 = "" + $rd0.State['run_token'] }
+    $acqDeadline = (Get-Date).AddSeconds(45)
+    while ($true) {
+        $lock = Enter-Q4Mutex -TimeoutMs 1000
+        if ($lock.Held) { break }
+        if ($env:OS -eq 'Windows_NT' -and $tok0 -match '^[0-9a-f]{32}$') {
+            try {
+                $evA = [System.Threading.EventWaitHandle]::OpenExisting("Local\ModelServe-Qwen4-flush-abort-$tok0")
+                [void]$evA.Set(); $evA.Dispose()
+            } catch { }   # no event yet / already gone: keep retrying the lock
+        }
+        if ((Get-Date) -ge $acqDeadline) { break }
+    }
+} else {
+    $lock = Enter-Q4Mutex -TimeoutMs 10000
+}
 if (-not $lock.Held) {
     Write-Host ("refusing: '{0}' is held (start/stop in progress) - nothing was read as final, nothing was signalled; retry." -f $script:Q4MutexName) -ForegroundColor Red
     exit 1
@@ -136,8 +180,19 @@ try {
         exit 0
     }
 
-    # schema-valid state: the unified verified teardown (same code as start cleanup)
-    $t = Invoke-Q4VerifiedTeardown -State $rd.State
+    # schema-valid state: the unified verified teardown (same code as start cleanup;
+    # the graceful qdc flush runs ONLY here - an explicit stop - and never on -Immediate)
+    $t = Invoke-Q4VerifiedTeardown -State $rd.State -Graceful:(-not $Immediate)
+    # observation-only flush report; completion is claimed ONLY by the clean/blocked
+    # result lines below, never by the flush line itself
+    if ($t.Flush -eq 'confirmed') { Write-Host ("flush: CONFIRMED - " + $t.FlushDetail) -ForegroundColor Green }
+    elseif ($t.Flush -eq 'exited') {
+        Write-Host ("flush: " + $t.FlushDetail) -ForegroundColor Yellow
+        Write-Host '       no disk-cache save line in the server log after the signal - save NOT VERIFIED' -ForegroundColor Yellow
+    }
+    elseif ($t.Flush -eq 'aborted') { Write-Host 'flush: ABORTED - an immediate-stop request ended the graceful window; no save claim' -ForegroundColor Yellow }
+    elseif ($t.Flush -eq 'unconfirmed') { Write-Host 'flush: UNCONFIRMED - CTRL_BREAK not delivered or the window expired; no save claim' -ForegroundColor Yellow }
+    foreach ($n in $t.Notes) { Write-Host ("  " + $n) -ForegroundColor DarkGray }
     if ($t.Stopped.Count) { Write-Host ("stopped: " + ($t.Stopped -join ', ')) }
     if ($t.Result -eq 'clean') {
         if (Remove-Q4StateFiles -RunToken $rd.State['run_token']) { Write-Host 'state removed (tree provably gone)' }

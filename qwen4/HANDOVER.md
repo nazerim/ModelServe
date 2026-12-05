@@ -1,73 +1,110 @@
 # Qwen4 handover (read this first after a /compact or in a new session)
 
-Last updated 2026-12-05. Details: `PROFILES.md` (start commands), `ladder/RESULTS.md` (measurements),
-`OVERNIGHT.md` (history of the overnight run), `TODO.md`, `win/README.md` (deployment).
+Last updated 2026-12-05 evening. Nothing is running. Details: `PROFILES.md` (start commands),
+`ladder/RESULTS.md` (all measurements, chronological), `win/README.md` (deployment), `TODO.md`,
+`OVERNIGHT.md` (earlier history). Run-by-run notes of 2026-12-05 are in git history.
 
 ## State
-- Windows-only Qwen4-35B-A3B UD-Q6_K. Nothing needs to be running; the user does not require a server.
-- Qwen3.8 (`C:\ModelServe\win`, `llama-cuda32303`, `C:\ModelServe\spike`) is stable. **Do not touch.**
-- Repo branch `qwen4-windows` (public repo, pushed as one squashed commit; full history on local
-  `qwen4-windows-history`). `main` unchanged. `qwen4-watchdog-wip` is parked, local only.
-- `opencode.json` (local provider `qwen4-local`) is deliberately not tracked (`.git/info/exclude`): it names a
-  LAN host. llama.cpp branch `qwen4-kvstream` is pushed to the public fork `nazerim/llama.cpp-disk-cache`.
+- Windows-only Qwen4-35B-A3B UD-Q6_K on RTX 5070 Ti (CUDA0, PCIe gen4 x16) + RTX 3080 (CUDA1, gen4 **x4**),
+  128 GB RAM. Qwen3.8 (`C:\ModelServe\win`, `llama-cuda32303`, `spike`) is stable. **Do not touch.**
+- **Installed and verified: fork build `df22210ee`** in `C:\ModelServe\qwen4\llama-qdc` (pin in
+  `win/config.ps1`); deployed `qwen4\win` equals repo `qwen4/win` at the end of the run.
+- llama.cpp clone `C:\ModelServe\qwen4-build\src`, branch `qwen4-kvstream`, HEAD `03a7db60b`, **ahead of the
+  installed build** (see "Not installed"). `build-13.4` holds the A1 test build made just before that commit
+  (embedded build-info still `c58ede37c`): rebuild before using or installing it.
+- Repo branch `qwen4-windows` (public repo). Pushes are squashed; full local history on `qwen4-windows-history*`.
+  `main` unchanged; `qwen4-watchdog-wip` parked, local only. `opencode.json` is deliberately untracked.
+- llama.cpp is published on the public fork `nazerim/llama.cpp-disk-cache`, branch `qwen4-kvstream`.
 
-## Where things are (Windows, under `C:\ModelServe`)
-| Path | Content |
+## Usable profiles (all experts in VRAM, f16 K/V; commands in PROFILES.md)
+| Profile | Near-full prompt: prefill / decode t/s | Decode by depth on real context | Min free MiB |
+|---|---|---|---|
+| 512K ub1024 split 17,25 | 1246 / 45 | 60@128K 55@256K 50@384K 47@488K | 1172 / 571 |
+| 896K ub512 18,24, STAGE_MAX 393216 | 536 / 37 | 60 54 50 46@512K 43@640K 40@768K | 943 / 1685; **467 on 5070 Ti in the depth run** |
+| 1M ub512 18,24, STAGE_MAX 196608 | 469 / 35 | not measured | 1209 / 1831 (fit, clean desktop) |
+- 896K needs a lower cut-off or one block moved to the 3080 before daily use.
+- Desktop: morning of 2026-12-05 (free before load ~14860 / 20230) = worst normal day; fresh reboot ~15170 / 20226.
+- Targets (user): 512K minimum, ~896K practical ceiling (compacts there). Strata on the same hardware under
+  Linux (Qwen3.8 Flash Next, 32K resident) ~1000/50 is a rough target only.
+
+## What the switches do (fork)
+| Env | Effect |
 |---|---|
-| `qwen4\win` | deployed scripts; keep identical to repo `qwen4/win` |
-| `qwen4\llama` | official llama.cpp b12973 (default track) |
-| `qwen4\llama-qdc` | fork build (`QWEN4_BIN=qdc`), commit pin in `win/config.ps1` (`4f7b45dbf`) |
-| `qwen4\llama-qdc-a7d267c0a`, `qwen4\cache` | old build copy; disk cache (synthetic test prompts) |
-| `qwen4-build\src` | llama.cpp clone, branch `qwen4-kvstream`: `a7d267c0a` merge of disk-cache fork onto b12988, `543a6109d` KV stream A, `4f7b45dbf` prefill staging. Local only |
-| `qwen4-build\build-qdc.cmd` | build (`build-qdc.cmd 13.4`); source in repo `qwen4/build/` |
-| `qwen4-build\parity\kld.ps1` | logit parity; make a base file first (`-Base`, official build; about 20 GB, delete after) |
-| `q4-ladder\` | running copies of `qwen4/ladder/*.ps1`, `results\` raw logs, `manual-stop.ps1` |
+| `QWEN4_BIN=qdc` | fork build (disk cache on by default; stores prompt text in clear) |
+| `LLAMA_KV_STREAM=1` | f16 attention K/V of the 10 QSA layers in pinned RAM; decode reads selected rows |
+| `LLAMA_KV_STREAM_INDEXER=1` | QSA indexer master in RAM, compact pooled keys in VRAM (needs the above) |
+| `LLAMA_KV_STREAM_STAGE=1` | prefill copies each layer's live K/V to VRAM per ubatch |
+| `LLAMA_KV_STREAM_STAGE_MAX=N` | stage only up to N cells; reserve sized to N. 0/unset = all |
+| `LLAMA_KV_STREAM_DRAFT_STAGE`, `LLAMA_QSA_TILE`, `LLAMA_QSA_KV_ROWS`, `LLAMA_QSA_INDEXER_F16` | clone only, not installed |
+Scripts: `start.cmd -SpecType draft-mtp [-SpecNMax n] [-BackendSampling]` (MTP; disk cache forced off).
+No resident VRAM window exists (nothing like Strata's 32K cache). No quantized streaming.
 
-## Proven (one near-capacity prompt each)
-192K f16, 256K q8, 512K q8, **1M q8** (official, KV on GPU, experts partly in RAM); 256K f16 with KV
-streaming + prefill staging (qdc). qdc without streaming and with streaming match official logits at 16K.
+## Verification facts (do not relearn)
+- Output check: `qwen4-build\parity\kld3.ps1` (32K, ub512, official base; base file ~16 GB, removed by the
+  script). Pass = max KLD ~0.000067, 100% same top token, 0 `graph reallocation`. **16K is not enough.**
+- Above ~33K (and in decode) CUDA sparse FlashAttention differs from dense, **stock llama.cpp too**; ubatch
+  size also changes output (official ub128 vs ub512: KLD 1.18, top-1 96.9%). An exact one-cell oracle
+  (`build/sparse-fa-oracle.patch`, `test-backend-ops -p sparse_oracle`) passed 12/12: numerics, not corruption.
+  Judge long context by perplexity + retrieval.
+- Any graph whose node count or backend order alternates (decode vs prefill) wipes the scheduler reservation
+  and reallocates every ubatch. Require 0 recurring reallocations.
+- Parked: sparse-FA gate relaxation (wrong output; also MSVC ICF folds the two `get_name` functions, so
+  `ggml_backend_buft_is_cuda_kv_stream` is true for ordinary CUDA buffers - it is still used by `cpy.cu`,
+  harmless in parity so far; fix with a real tag if touched). Query tiling (needs a plan-retention hook).
 
-## What KV streaming is and is not
-- Is: f16 attention K/V of the 10 QSA layers in pinned host RAM, one buffer type per GPU
-  (`LLAMA_KV_STREAM=1`). Decode reads selected rows zero-copy. `LLAMA_KV_STREAM_STAGE=1` copies each layer's
-  whole live K/V into VRAM for batches >= 32 tokens (192K: 1219 vs 411 t/s).
-- Is not: **no resident VRAM window** (nothing like Strata's 32K resident), so no resident-size knob.
-  No quantized K/V. Not tried at 512K/1M (the staging copy grows with the context: 2 GiB per layer pair at 1M).
-- A server log calls prefill staging "stage B". In plans, stage B = quantized streaming, C = residency cache.
+## Not installed (clone), in order of value
+**A1 - selected-row decode for quantized K/V in VRAM** (`LLAMA_QSA_KV_ROWS=1` + `LLAMA_QSA_INDEXER_F16=1`,
+`ladder/a1-test.ps1`). Without it the quantized path reads the whole cache per token. q8_0/q4_0 at 172K:
+decode 44.5 -> 82 t/s, prefill ~4000 both, 5/5 identical outputs (rows must stay sorted: CUB top-k is
+unordered), 3/3 recall, 0 reallocations, 32K parity PASS with switches off. M3 perplexity (64K, prefill path,
+q8_0 indexer): f16 2.3435, q8/q8 2.3419, q8/q4 2.3428.
+Required before acceptance: (1) decode-side perplexity (one token at a time, or server logprobs) <=1% vs f16,
+q8/q4 <=0.5% vs q8/q8; (2) confirm native indexed VEC on both GPUs (trace/log); (3) edit/rollback/disk-restore
+equals fresh; (4) near-capacity run, >=512 MiB free, 3/3; (5) deploy, launcher switches, suite, parity;
+(6) **user judges q8/q4 before it becomes a profile**. Then maybe ~256-300K fully in VRAM (estimate) or MTP.
+**A2** quantized streaming: not built; MMA prefill and 2-3 query verify need full-view f16 scratch.
+**MTP:** 32K VRAM, official: 102.5 -> 124-129 t/s (n-max 2 + `-bs`; p-min is harmful). With streaming at
+192K +2%, at 512K slower: verify costs 7-9 ms per extra token (selected rows over PCIe). Ideas: shared 8-query
+sparse gather for 2-3 queries; skip duplicate catch-up pass. Draft stream+compact (`c58ede37c`) loads 512K MTP
+but leaves 271 MiB on the 3080: held.
+**Other:** feed compact `n_vis` straight to the lightning indexer (arbiter's next prefill bet); token embedding
+(PLE) table is lazy-read, Strata locks it in RAM for 2-3% (unmeasured here).
 
-## Disk cache (qdc, on by default; stores prompt text in clear)
-Eviction from the RAM cache writes to disk and is reused after restart (verified at 32K). The shutdown save
-never runs: `stop` kills the process (`win/lifecycle.ps1`, Kill-Confirmed). Design guidance from
-`gpt-6.2-sol`: `Q4Launch` gives the child no attachable console, so a stop-only patch cannot send
-CTRL_BREAK. Needs an isolated console or documented process group, a separate sender, proof of recipient
-scope, wait on the verified handle, existing kill as backstop; abort paths stay immediate kill.
+## Untested / cosmetic
+`stop -Immediate` during a real flush (fixture only); clean stop prints an empty exit code; no stability,
+multi-turn or concurrency tests; vision untested; native Linux vs Windows comparison not done.
 
-## Quantized streaming: source facts (reviewer claims, verify before use)
-CUDA reads quantized K/V selectively only with `kv_rows`; the mask-only path reads the whole cache per token.
-q8_0/q8_0 VEC kernel: rows read in place for single-query decode (row list padded to 256, one list per
-sequence). MMA prefill converts to full-view f16 scratch; selective conversion falls back when the list is
-large. Sketch: allow q8_0 in the allocation gate (`llama-kv-cache.cpp`), have `build_qsa_sel` give I32 row
-ids plus a compact mask for decode. Mixed q8_0/q4_0 kernel is compiled in qdc but never tested.
+## Where things are (under `C:\ModelServe`)
+`qwen4\win` deployed scripts; `qwen4\llama` official b12973; `qwen4\llama-qdc` installed fork (older copies
+`llama-qdc-*`, ~3.3 GB, deletable with the user's OK); `qwen4\cache` disk cache (synthetic prompts);
+`qwen4-build\` clone, `build-qdc.cmd 13.4`, `parity\*.ps1`, `tmp\` saved patches, `draft-stream` worktree
+(removable); `q4-ladder\` running copies of `ladder/*.ps1` and `results\` raw logs.
 
-## How to test
-- Ladder: `C:\ModelServe\q4-ladder\run-long.ps1 -Ctx .. -Split .. -Label ..` (Long prompt + armed backstop
-  monitor; aborts below 400 MiB or 10 s without telemetry; sampled about once a second, so brief spikes can be
-  missed; exit 4 = backstop ended early, run not valid). Set `QWEN4_BIN` / `LLAMA_KV_STREAM*` in the same
-  PowerShell; through `powershell -Command`, quote `-Split "18,24"`.
-- Scripts: `qwen4/win/tests/run-tests.ps1` (175 passed on 2026-12-05) needs no Qwen4 server running.
-- After a llama.cpp rebuild: commit in the clone, rebuild, copy to `qwen4\llama-qdc`, update the pin.
-- Only `C:\ModelServe` is exempt from Norton. Use Windows git in the build clone (WSL git shows CRLF noise).
+## How to test and deploy
+- Long prompt: `q4-ladder\run-long.ps1 -Ctx .. -Split .. -Label ..` (armed monitor, aborts < 400 MiB; exit 4 =
+  invalid). Depth by context: add `-Depth` (needs `extract-context.py` output in
+  `qwen4-test-scratch\depth-ctx`; delete it afterwards). MTP A/B: `mtp-test.ps1` (set `$env:QWEN4_REPO`).
+- Suite: `win/tests/run-tests.ps1` (192/0 on 2026-12-05), no Qwen4 server running.
+- Deploy: commit in clone, build, `kld3.ps1`, back up and copy binaries to `llama-qdc`, update the pin, copy
+  `win/` and `ladder/`.
+- Only `C:\ModelServe` is Norton-exempt. Use Windows git in the clone (WSL git shows CRLF noise). In
+  `powershell -Command`, quote `-Split "18,24"`. PowerShell variables are case-insensitive.
+- Session-history text (`opencode.db`): read-only, local server only, outside repo, never sent to cloud agents,
+  mask secrets, disk cache off, delete after, report only counts and timings.
 
 ## Working agreements (user)
-- one-shot skill; two active agents including the coordinator.
-- Plan/design `claude-agent/opus`; code `alibaba-token-plan/qwen3.8-flash#low` (may end early: check files,
-  tell the same session to continue); code review `openai/gpt-6.1-terra#low`; judgement calls
-  `openai/gpt-6.2-sol`; other review/verification `alibaba-token-plan/qwen4-max`.
-- Keep it simple; no edge-case frameworks. A context "works" only after a near-capacity prompt.
-- Dev window for Qwen4. No global installs without asking (CUDA 13.4 is enough). No Strata build (source
-  reading is fine). Ask before pushing llama.cpp branches. Never print keys.
+- `one-shot` skill (load skill id `one-shot`). One subagent per provider may run in parallel.
+- Plan/design `openai/gpt-6.2-astra` or `claude-agent/opus` (one designs, a different lineage reviews/arbitrates);
+  code `alibaba-token-plan/qwen3.8-flash#low`; code review `openai/gpt-6.1-terra#low` or
+  `alibaba-token-plan/qwen4-max`; arbitration `openai/gpt-6.2-sol` (or opus when asked).
+- Build on and optimise existing code rather than adding more; keep it simple; reviews include efficiency.
+- A context "works" only after a near-capacity prompt. Correctness first, then speed.
+- No global installs, reboots, Qwen3.8 changes or Strata builds without asking. Push only when asked. Public
+  repos: no LAN host names, GPU UUIDs, secrets or local user paths.
 
-## Open work (user request 2026-12-05, in order)
-1. 1M with f16 streaming? Resident KV window (e.g. 32K, then larger; tune free VRAM vs speed): not built.
-2. Clean stop so the disk-cache shutdown save runs.
-3. Compressed-cache streaming (q8_0/q8_0, then q8_0/q4_0).
+## Open questions for the user
+q8/q4 as a profile (after A1 checks)? Delete old `llama-qdc-*` copies and the `draft-stream` worktree?
+
+## Resume prompt
+"Resume Qwen4 work from qwen4/HANDOVER.md: load the one-shot skill, check nothing is running, then do A1
+acceptance checks (1) and (2) and report."

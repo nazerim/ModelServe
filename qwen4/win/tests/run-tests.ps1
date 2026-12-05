@@ -5,7 +5,7 @@
   launching the REAL server. OS-touching gates run through the documented test seams
   in config.ps1 (QWEN4_TEST_FAKE_LLAMA / QWEN4_TEST_GPU_FREE / QWEN4_TEST_PORT_OWNERS /
   QWEN4_TEST_MODELS_JSON / QWEN4_TEST_SKIP_ASSETS / QWEN4_TEST_CIM_FAIL, all inert
-  unless QWEN4_TESTS_RUNNING=1). The lifecycle tests (T26-T31) DO run real native
+  unless QWEN4_TESTS_RUNNING=1). The lifecycle tests (T26-T31, T39) DO run real native
   processes - but only a compiled TEST FIXTURE (native-fixture.cs), never llama-server.
 
   EXECUTABLE SCRATCH CONSTRAINT (operator authorization, 2026-12-04): only C:\ModelServe
@@ -201,11 +201,47 @@ $r = Run2 -Script (Join-Path $win 'serve.ps1') -ScriptArgs @('-DryRun')
 $need = @('CTX=32768', 'NP=1', 'SPEC=off', 'DISK=off', 'PORT=8001', 'BIND=127.0.0.1', 'ALIAS=qwen4-35b-a3b',
           '-np 1', '--load-mode mmap', '--spec-type none', '--host 127.0.0.1', '--port 8001', '--jinja', '--alias')
 $miss = @($need | Where-Object { $r.Text -notlike ('*' + $_ + '*') })
-$forb = @('--cache-disk', '--cache-dir', '--api-key', '-ctkd', 'ngram', '--no-mmap', '--mlock')
+$forb = @('--cache-disk', '--cache-dir', '--api-key', '-ctkd', 'ngram', '--no-mmap', '--mlock',
+          '--spec-draft', '-bs')
 $hit  = @($forb | Where-Object { $r.Text -like ('*' + $_ + '*') })
 if ($r.Code -eq 0 -and -not $miss.Count -and -not $hit.Count) { Ok 'T3-dryrun record+argv contract' }
 else { Ko 'T3-dryrun' ("exit=$($r.Code) missing=[$($miss -join ' ')] forbidden=[$($hit -join ' ')]") }
-if ($r.Text -notmatch '--spec-type\s+(?!none)') { Ok 'T3b-MTP explicitly off' } else { Ko 'T3b-spec' 'non-none spec type in argv' }
+# T3b: default stays MTP-explicitly-off: exactly --spec-type none, no draft flags, no -bs
+if ($r.Text -match '--spec-type none' -and $r.Text -notmatch '--spec-type\s+(?!none)' -and
+    $r.Text -notmatch '--spec-draft| -bs(\s|$)') { Ok 'T3b-default MTP explicitly off (no draft passthrough, no -bs)' }
+else { Ko 'T3b-spec' 'non-none spec surface in the default dry-run' }
+# T3c: -SpecType draft-mtp (b12973 track): flag pair present in the exact position, record
+# shows SPEC, nothing else spec-related leaks in; n-max defaults to 2.
+$cmdT3 = { param($t) ([regex]::Match($t, '(?m)^cmd: (.*)$')).Groups[1].Value }
+$r = Run2 -Script (Join-Path $win 'serve.ps1') -ScriptArgs @('-DryRun', '-SpecType', 'draft-mtp')
+$cmdM = & $cmdT3 $r.Text
+if ($r.Code -eq 0 -and $cmdM -like '*--spec-type draft-mtp --spec-draft-n-max 2 --host *' -and
+    $cmdM -notmatch '--spec-draft-(model|hf|p-min)| -bs' -and $r.Text -match 'SPEC=draft-mtp:n2' -and $r.Text -match 'DISK=off') {
+    Ok 'T3c-draft-mtp: --spec-type draft-mtp + --spec-draft-n-max 2 in argv, record SPEC=draft-mtp:n2'
+} else { Ko 'T3c-draft-mtp' ("exit=$($r.Code) cmd=[$cmdM]") }
+# T3d: -SpecNMax override + -BackendSampling (-bs right after the n-max pair)
+$r = Run2 -Script (Join-Path $win 'serve.ps1') -ScriptArgs @('-DryRun', '-SpecType', 'draft-mtp', '-SpecNMax', '5', '-BackendSampling')
+$cmdM2 = & $cmdT3 $r.Text
+if ($r.Code -eq 0 -and $cmdM2 -like '*--spec-draft-n-max 5 -bs --host *' -and $r.Text -match 'SPEC=draft-mtp:n5\+bs') {
+    Ok 'T3d-draft-mtp n-max 5 + -bs forwarded, record shows +bs suffix'
+} else { Ko 'T3d-draft-nmax-bs' ("exit=$($r.Code) cmd=[$cmdM2]") }
+# T3e: values outside the sets die before anything is assembled (no cmd line, no record)
+$specBad = @( @('-SpecType','mtp'), @('-SpecType','draft-mtp --spec-draft-hf x'), @('-SpecNMax','9'), @('-SpecNMax','0') )
+foreach ($c in $specBad) {
+    $r = Run2 -Script (Join-Path $win 'serve.ps1') -ScriptArgs (@('-DryRun') + $c)
+    if ($r.Code -ne 0 -and $r.Text -notmatch 'cmd: ') { Ok ("T3e-refused spec value: {0} {1}" -f $c[0], $c[1]) }
+    else { Ko ("T3e-" + $c[0] + $c[1]) ("exit=$($r.Code)") }
+}
+# T3f: draft-mtp FORCES the qdc disk cache off (untested restore): flags gone, record off,
+# loud message. Then -NoCacheDisk+none still identical (T37 covers the none track).
+$prevBinT3 = $env:QWEN4_BIN; $env:QWEN4_BIN = 'qdc'
+$r = Run2 -Script (Join-Path $win 'serve.ps1') -ScriptArgs @('-DryRun', '-SpecType', 'draft-mtp')
+$cmdM3 = & $cmdT3 $r.Text
+if ($r.Code -eq 0 -and $cmdM3 -notmatch '--cache-disk' -and $r.Text -match 'DISK=off' -and
+    $r.Text -match 'FORCED OFF' -and $cmdM3 -like '*--spec-type draft-mtp --spec-draft-n-max 2 *') {
+    Ok 'T3f-draft-mtp forces disk cache OFF on qdc (message + no cache-disk flags)'
+} else { Ko 'T3f-mtp-cachedisk' ("exit=$($r.Code) cmd=[$cmdM3] msg=$($r.Text -match 'FORCED OFF')") }
+$env:QWEN4_BIN = $prevBinT3
 
 # ---------------------------------------------------------------------------
 # T4: telemetry fail-closed
@@ -1015,7 +1051,7 @@ if ($chainOk) {
         $rs = Run2 -Script (Join-Path $win 'stop.ps1') -ScriptArgs @()
         $srvGone = Wait-ProcGone $srvPid 8000
         $wGone = Wait-ProcGone $wPid 8000
-        if ($rs.Code -eq 0 -and $rs.Text -match 'stopped: server' -and $srvGone -and $wGone -and -not (Test-Path -LiteralPath $script:Q4State)) {
+        if ($rs.Code -eq 0 -and $rs.Text -match 'stopped: server' -and $rs.Text -notmatch 'flush:' -and $srvGone -and $wGone -and -not (Test-Path -LiteralPath $script:Q4State)) {
             Ok 'T27c-verified stop kills the recorded chain, confirms exits, removes state'
         } else { Ko 'T27c-stop' ("exit=$($rs.Code) srvGone=$srvGone wGone=$wGone :: " + (($rs.Text -split "`n" | Select-Object -First 4) -join ' / ')) }
     }
@@ -1418,6 +1454,16 @@ $r = Run2 -Script (Join-Path $win 'stop.ps1') -ScriptArgs @()
 if ($r.Code -ne 0 -and $r.Text -match 'no server\.state' -and $r.Text -match 'llama-qdc' -and $r.Text -notmatch 'left running') { Ok 'T37i-qdc server is OURS for stop with QWEN4_BIN unset (refuses, never filed foreign)' }
 else { Ko 'T37i-attrib' ("exit=$($r.Code) " + (($r.Text -split "`n" | Select-Object -First 3) -join ' / ')) }
 $env:QWEN4_TEST_FAKE_LLAMA = ''
+# j) start forwards the MTP knobs to serve. Same either-way honesty as g (a live
+#    llama-server on this host refuses at the coexistence gate before serve runs).
+$r = Run2 -Script (Join-Path $win 'start.ps1') -ScriptArgs @('-DryRun', '-SpecType', 'draft-mtp', '-SpecNMax', '3', '-BackendSampling')
+$cmdJ = [regex]::Match($r.Text, '(?m)^\s*(?:\| )?cmd: (.*)$').Groups[1].Value   # start.ps1 prefixes serve's lines with '  | '
+if (($r.Code -eq 0 -and $cmdJ -like '*--spec-type draft-mtp --spec-draft-n-max 3 -bs *') -or $r.Text -match 'already running|already listening') {
+    Ok 'T37j-start forwards -SpecType/-SpecNMax/-BackendSampling to serve (or gate refuses honestly)'
+} else { Ko 'T37j-mtp-forward' ("exit=$($r.Code) cmd=[$cmdJ]") }
+# k) unknown -SpecType dies in start's own binder - nothing is forwarded or assembled
+$r = Run2 -Script (Join-Path $win 'start.ps1') -ScriptArgs @('-DryRun', '-SpecType', 'eagle3')
+if ($r.Code -ne 0 -and -not (Get-DryCmdLine $r)) { Ok 'T37k-start binder refuses unknown -SpecType' } else { Ko 'T37k-badtype' ("exit=$($r.Code)") }
 
 # ---------------------------------------------------------------------------
 # T38: Test-Q4DescendantOf PID-reuse staleness filter (pure unit; the shared
@@ -1428,7 +1474,7 @@ $env:QWEN4_TEST_FAKE_LLAMA = ''
 # Equal or unknown timestamps keep the current behaviour. Get-Q4ProcInfo is
 # shadowed with a synthetic table (same technique as T35's provider shadow) so no
 # CIM query and no process is touched; the harness's real function is restored.
-$origGPI38 = Get-Item Function:\Get-Q4ProcInfo
+$origGPI38 = (Get-Item Function:\Get-Q4ProcInfo).ScriptBlock   # the ScriptBlock, not the FunctionInfo: Set-Item with a FunctionInfo value does not reinstate the definition
 function Get-Q4ProcInfo {
     param([int]$ProcId)
     $e = $script:t38[$ProcId]
@@ -1473,6 +1519,277 @@ if ((Test-Q4DescendantOf 500 400) -eq 'unreadable') { Ok 'T38h-unreadable ancest
 else { Ko 'T38h-unreadable' (Test-Q4DescendantOf 500 400) }
 Set-Item Function:\Get-Q4ProcInfo $origGPI38
 Remove-Item Variable:\script:t38 -ErrorAction SilentlyContinue
+
+# ---------------------------------------------------------------------------
+# T39: graceful qdc stop - dedicated hidden console + Q4Launch 'stop' verb.
+# Sender identity and recipient scope are proven directly against a Q4Launch-spawned
+# fixture (T39a/b); the flush / timeout / kill-backstop and -Immediate wiring run end
+# to end through stop.ps1 against a qdc-PATH fixture chain (T39c/d/e). Windows only;
+# all fixtures are the compiled native-fixture.cs under the scratch root - the real
+# server is never involved.
+if ($nativeOk) {
+    $fxB = Join-Path $htDir 'fixture.exe'      # compiled in T26 setup (break surface above)
+    # Invoke the sender directly (EAP lowered: 5.1 native-stderr trap; the exit code is
+    # the contract, the text is data for the assertions).
+    function Invoke-Sender([int]$tPid, [long]$tTicks) {
+        $prevE = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+        try {
+            $o = & $script:Q4Helper 'stop' "$tPid" "$tTicks" 2>&1
+            $code = $LASTEXITCODE
+        } finally { $ErrorActionPreference = $prevE }
+        $txt = @($o | ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { [string]$_ } }) -join ' / '
+        return [pscustomobject]@{ Code = $code; Text = $txt }
+    }
+    # fixture child through the REAL Q4Launch spec path (hidden dedicated console +
+    # own process group), resumed and serving.
+    function Start-BreakChild {
+        param([string]$tag, [string]$marker, [string]$port, [switch]$Ignore)
+        $env:Q4_FIXTURE_BREAK_MARKER = $marker
+        if ($Ignore) { $env:Q4_FIXTURE_IGNORE_BREAK = '1' } else { Remove-Item Env:Q4_FIXTURE_IGNORE_BREAK -ErrorAction SilentlyContinue }
+        $w = Start-Process powershell.exe -ArgumentList @('-NoProfile','-Command','Start-Sleep 120') -PassThru -WindowStyle Hidden
+        $spec = New-Helperspec $w.Id $w.StartTime.ToUniversalTime().Ticks $tag $port
+        $h = Start-HelperProc $spec
+        $pub = $null
+        for ($i = 0; $i -lt 100 -and -not $pub; $i++) { Start-Sleep -Milliseconds 100; $pub = Read-Q4LaunchPub -Path (Join-Path $htDir "$tag.pub") }
+        if (-not $pub -or -not $pub.Ok) {
+            if (-not $h.HasExited) { try { $h.Kill() } catch { } }
+            try { if (-not $w.HasExited) { $w.Kill() } } catch { }
+            return $null
+        }
+        $ev = [System.Threading.EventWaitHandle]::OpenExisting("Local\q4-test-resume-$tag"); [void]$ev.Set(); $ev.Dispose()
+        Start-Sleep -Milliseconds 400        # child running, attached to its own console
+        return @{ w = $w; h = $h; pid = $pub.Pid; ticks = $pub.Ticks }
+    }
+    function Stop-BreakChild($c) {
+        if ($c) {
+            if (-not $c.h.HasExited) { try { $c.h.Kill() } catch { } }
+            if (-not $c.w.HasExited) { try { $c.w.Kill() } catch { } }
+            try { $c.h.Dispose() } catch { }; try { $c.w.Dispose() } catch { }
+        }
+        Remove-Item Env:Q4_FIXTURE_BREAK_MARKER, Env:Q4_FIXTURE_IGNORE_BREAK -ErrorAction SilentlyContinue
+    }
+    # a) sender identity: wrong ticks => exit 3, NOTHING sent (child alive, no marker)
+    $ca = Start-BreakChild 't39a' (Join-Path $htDir 't39a.break') '18110'
+    if (-not $ca) { Ko 'T39a-setup' 'break child not started' }
+    else {
+        $sa = Invoke-Sender ([int]$ca.pid) ([long]($ca.ticks + 1))
+        $aliveA = $false
+        try { $pa = [System.Diagnostics.Process]::GetProcessById([int]$ca.pid); $aliveA = -not $pa.HasExited; $pa.Dispose() } catch { }
+        if ($sa.Code -eq 3 -and $aliveA -and -not (Test-Path (Join-Path $htDir 't39a.break'))) {
+            Ok 'T39a-sender refuses wrong ticks (exit 3): nothing sent, child alive, no marker'
+        } else { Ko 'T39a-ticks' ("exit=$($sa.Code) alive=$aliveA") }
+        Stop-BreakChild $ca
+    }
+    # b) recipient scope: ONE CTRL_BREAK with the verified ticks reaches ONLY the
+    #    server's own console group. Proof: the fixture writes its marker and exits 0
+    #    (helper propagates the code); the SENDER survives with exit 0 (had it received
+    #    the event, its default handler would have ended it with 0xC000013A); the WRAPPER
+    #    stays alive (different console); an UNRELATED own-console fixture instance (a
+    #    second console + group) never sees the event either.
+    $markerB = Join-Path $htDir 't39b.break'
+    $cb = Start-BreakChild 't39b' $markerB '18111'
+    $unMarker = Join-Path $htDir 't39b-unrelated.break'
+    $un = $null
+    $env:Q4_FIXTURE_BREAK_MARKER = $unMarker; $env:Q4_FIXTURE_IGNORE_BREAK = ''
+    $un = Start-Process $fxB -ArgumentList @('--host','127.0.0.1','--port','18112') -PassThru -WindowStyle Hidden
+    Remove-Item Env:Q4_FIXTURE_BREAK_MARKER -ErrorAction SilentlyContinue
+    if (-not $cb) { Ko 'T39b-setup' 'break child not started' }
+    else {
+        $sb = Invoke-Sender ([int]$cb.pid) ([long]$cb.ticks)
+        $helperExit = $null
+        if ($cb.h.WaitForExit(15000)) { $helperExit = $cb.h.ExitCode }
+        $wrapperAlive = -not $cb.w.HasExited
+        Start-Sleep -Milliseconds 800
+        $unAlive = $un -and -not $un.HasExited
+        if ($sb.Code -eq 0 -and $helperExit -eq 0 -and (Test-Path $markerB) -and $wrapperAlive -and
+            $unAlive -and -not (Test-Path $unMarker)) {
+            Ok 'T39b-CTRL_BREAK reaches ONLY the verified server: marker + clean exit 0; sender/wrapper/unrelated console untouched'
+        } else { Ko 'T39b-scope' ("send=$($sb.Code) helperExit=$helperExit wrapperAlive=$wrapperAlive un=$unAlive unMarker=$(Test-Path $unMarker)") }
+        Stop-BreakChild $cb
+    }
+    try { if ($un -and -not $un.HasExited) { $un.Kill() } } catch { }
+    Remove-Item Env:Q4_FIXTURE_BREAK_MARKER, Env:Q4_FIXTURE_IGNORE_BREAK -ErrorAction SilentlyContinue
+    # c/d/e: the FULL chain through stop.ps1 against a qdc-PATH fixture (named
+    # llama-server.exe under <root>\llama-qdc so the graceful gate fires; serve -NoVerify
+    # skips the fork-commit probe the fixture cannot satisfy).
+    $fxQdcDir = Join-Path $root 'llama-qdc'
+    New-Item -ItemType Directory -Force -Path $fxQdcDir | Out-Null
+    $prevEapX = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    & $csc /nologo /optimize /target:exe /out:"$fxQdcDir\llama-server.exe" (Get-Q4PlainPath (Join-Path $PSScriptRoot 'native-fixture.cs')) 2>&1 | Out-Null
+    $fxRc39 = $LASTEXITCODE
+    $ErrorActionPreference = $prevEapX
+    if ($fxRc39 -ne 0 -or -not (Test-Path -LiteralPath (Join-Path $fxQdcDir 'llama-server.exe'))) {
+        Ko 'T39-setup' "qdc fixture compile rc=$fxRc39"
+    } else {
+        $prevBin = $env:QWEN4_BIN; $prevFlushSeam = $env:QWEN4_TEST_FLUSH_WAIT_MS
+        $env:QWEN4_BIN = 'qdc'
+        # c) flush CONFIRMED: the fixture self-exits (code 0) on the first CTRL_BREAK;
+        #    the default stop must report it, and the kill pass finds nothing to kill.
+        $mkC = Join-Path $root 't39c.break'
+        Remove-Item -LiteralPath $mkC -Force -ErrorAction SilentlyContinue
+        $env:Q4_FIXTURE_BREAK_MARKER = $mkC
+        $env:QWEN4_TEST_FLUSH_WAIT_MS = '30000'
+        $r = Run2 -Script (Join-Path $win 'start.ps1') -ScriptArgs @('-Port', '18010', '-TimeoutSec', '90', '-NoVerify')
+        $rd = Read-Q4State
+        $srv39c = $(if ($rd.Status -eq 'ok') { [int]$rd.State['server_pid'] } else { 0 })
+        if ($r.Code -eq 0 -and $srv39c -gt 0) {
+            $rs = Run2 -Script (Join-Path $win 'stop.ps1') -ScriptArgs @()
+            $gone39c = Wait-ProcGone $srv39c 8000
+            if ($rs.Code -eq 0 -and $rs.Text -match 'flush: CONFIRMED' -and (Test-Path $mkC) -and $gone39c -and
+                -not (Test-Path -LiteralPath $script:Q4State)) {
+                Ok 'T39c-qdc chain: graceful stop flushed (marker + self-exit), state removed'
+            } else { Ko 'T39c-graceful' ("exit=$($rs.Code) gone=$gone39c marker=$(Test-Path $mkC) :: " + (($rs.Text -split "`n" | Select-Object -First 4) -join ' / ')) }
+        } else { Ko 'T39c-setup' ("boot exit=$($r.Code) server=$srv39c :: " + (($r.Text -split "`n" | Select-Object -Last 4) -join ' / ')) }
+        Remove-Item -LiteralPath $mkC -Force -ErrorAction SilentlyContinue
+        # d) child IGNORES the signal: the bounded wait expires, flush is UNCONFIRMED,
+        #    and the unchanged verified kill pass completes the stop (state removed).
+        $env:Q4_FIXTURE_IGNORE_BREAK = '1'
+        $env:QWEN4_TEST_FLUSH_WAIT_MS = '2000'
+        $r = Run2 -Script (Join-Path $win 'start.ps1') -ScriptArgs @('-Port', '18011', '-TimeoutSec', '90', '-NoVerify')
+        $rd = Read-Q4State
+        $srv39d = $(if ($rd.Status -eq 'ok') { [int]$rd.State['server_pid'] } else { 0 })
+        if ($srv39d -gt 0) {
+            $rs = Run2 -Script (Join-Path $win 'stop.ps1') -ScriptArgs @()
+            $gone39d = Wait-ProcGone $srv39d 8000
+            if ($rs.Code -eq 0 -and $rs.Text -match 'flush: UNCONFIRMED' -and $gone39d -and
+                -not (Test-Path -LiteralPath $script:Q4State)) {
+                Ok 'T39d-signal ignored: UNCONFIRMED after the bounded wait, verified kill backstop completed'
+            } else { Ko 'T39d-ignore' ("exit=$($rs.Code) gone=$gone39d :: " + (($rs.Text -split "`n" | Select-Object -First 4) -join ' / ')) }
+        } else { Ko 'T39d-setup' ("boot exit=$($r.Code) :: " + (($r.Text -split "`n" | Select-Object -Last 4) -join ' / ')) }
+        Remove-Item Env:Q4_FIXTURE_IGNORE_BREAK -ErrorAction SilentlyContinue
+        # e) -Immediate (ladder / abort contract): NO CTRL_BREAK is sent even on the
+        #    qdc track (marker never written, no flush line), the kill pass alone stops
+        #    the verified chain.
+        $mkE = Join-Path $root 't39e.break'
+        Remove-Item -LiteralPath $mkE -Force -ErrorAction SilentlyContinue
+        $env:Q4_FIXTURE_BREAK_MARKER = $mkE
+        $env:QWEN4_TEST_FLUSH_WAIT_MS = '30000'
+        $r = Run2 -Script (Join-Path $win 'start.ps1') -ScriptArgs @('-Port', '18012', '-TimeoutSec', '90', '-NoVerify')
+        $rd = Read-Q4State
+        $srv39e = $(if ($rd.Status -eq 'ok') { [int]$rd.State['server_pid'] } else { 0 })
+        if ($srv39e -gt 0) {
+            $rs = Run2 -Script (Join-Path $win 'stop.ps1') -ScriptArgs @('-Immediate')
+            $gone39e = Wait-ProcGone $srv39e 8000
+            if ($rs.Code -eq 0 -and $rs.Text -notmatch 'flush:' -and -not (Test-Path $mkE) -and $gone39e -and
+                -not (Test-Path -LiteralPath $script:Q4State)) {
+                Ok 'T39e--Immediate: no flush attempt on the qdc track, verified kill only'
+            } else { Ko 'T39e-immediate' ("exit=$($rs.Code) marker=$(Test-Path $mkE) :: " + (($rs.Text -split "`n" | Select-Object -First 4) -join ' / ')) }
+        } else { Ko 'T39e-setup' ("boot exit=$($r.Code)") }
+        Remove-Item -LiteralPath $mkE -Force -ErrorAction SilentlyContinue
+        Remove-Item Env:Q4_FIXTURE_BREAK_MARKER -ErrorAction SilentlyContinue
+        # f) -Immediate INTERRUPTS a graceful stop that is inside its flush window: a
+        #    signal-ignoring fixture + a 180 s seam window would otherwise lock the armed
+        #    monitor out of a live server. Background graceful stop; wait until its abort
+        #    event exists (proves it is waiting - the event is created before the send);
+        #    then stop -Immediate must complete the kill in seconds, and the graceful
+        #    holder itself reports 'flush: ABORTED'.
+        $env:Q4_FIXTURE_IGNORE_BREAK = '1'
+        $env:QWEN4_TEST_FLUSH_WAIT_MS = '180000'
+        $r = Run2 -Script (Join-Path $win 'start.ps1') -ScriptArgs @('-Port', '18013', '-TimeoutSec', '90', '-NoVerify')
+        $rd = Read-Q4State
+        $srv39f = $(if ($rd.Status -eq 'ok') { [int]$rd.State['server_pid'] } else { 0 })
+        $tok39f = $(if ($rd.Status -eq 'ok') { "" + $rd.State['run_token'] } else { '' })
+        if ($srv39f -gt 0 -and $tok39f -match '^[0-9a-f]{32}$') {
+            $bgFLog = Join-Path $root 't39f.graceful.log'
+            $bgF = Start-Process powershell.exe -ArgumentList @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File', (Join-Path $win 'stop.ps1')) -PassThru -WindowStyle Hidden -RedirectStandardOutput $bgFLog
+            $evSeen = $false
+            $swF0 = [System.Diagnostics.Stopwatch]::StartNew()
+            while ($swF0.ElapsedMilliseconds -lt 30000 -and -not $evSeen) {
+                try { $evX = [System.Threading.EventWaitHandle]::OpenExisting("Local\ModelServe-Qwen4-flush-abort-$tok39f"); $evX.Dispose(); $evSeen = $true }
+                catch { Start-Sleep -Milliseconds 200 }
+            }
+            if (-not $evSeen) {
+                Ko 'T39f-window' 'graceful stop never entered the flush window (abort event absent for 30 s)'
+                $null = Run2 -Script (Join-Path $win 'stop.ps1') -ScriptArgs @('-Immediate')   # cleanup only
+            }
+            else {
+                $swF = [System.Diagnostics.Stopwatch]::StartNew()
+                $rs = Run2 -Script (Join-Path $win 'stop.ps1') -ScriptArgs @('-Immediate')
+                $elapsedF = [int]$swF.ElapsedMilliseconds
+                $gone39f = Wait-ProcGone $srv39f 8000
+                [void]$bgF.WaitForExit(20000)
+                $bgOut = "" + (Get-Content -LiteralPath $bgFLog -Raw -ErrorAction SilentlyContinue)
+                if ($rs.Code -eq 0 -and $gone39f -and $elapsedF -lt 30000 -and $bgOut -match 'flush: ABORTED') {
+                    Ok ("T39f--Immediate interrupts an in-flight flush wait: kill completed in {0} ms (<30 s window was 180 s)" -f $elapsedF)
+                } else { Ko 'T39f-abort' ("immediate=$($rs.Code) elapsed=${elapsedF}ms gone=$gone39f bgFlush=$(if ($bgOut -match 'flush: (\S+)') { $matches[1] } else { 'none' }) :: " + (($rs.Text -split "`n" | Select-Object -First 3) -join ' / ')) }
+            }
+            try { if ($bgF -and -not $bgF.HasExited) { $bgF.Kill() } } catch { }
+        } else { Ko 'T39f-setup' ("boot exit=$($r.Code) server=$srv39f") }
+        Remove-Item Env:Q4_FIXTURE_IGNORE_BREAK -ErrorAction SilentlyContinue
+        # belt: leave nothing of ours recorded for the following sections
+        $rdRes = Read-Q4State
+        if ($rdRes.Status -eq 'ok') { $null = Run2 -Script (Join-Path $win 'stop.ps1') -ScriptArgs @('-Immediate') }
+        $env:QWEN4_BIN = $prevBin
+        if ($prevFlushSeam) { $env:QWEN4_TEST_FLUSH_WAIT_MS = $prevFlushSeam } else { Remove-Item Env:QWEN4_TEST_FLUSH_WAIT_MS -ErrorAction SilentlyContinue }
+    }
+} elseif ($isWin) { Sk 'T39-graceful' 'helper/fixture compilation unavailable' }
+else { Sk 'T39-graceful' 'graceful-stop tests require Windows' }
+
+# ---------------------------------------------------------------------------
+# T40: own-descendant kill-pass adjudication (real-host PID-reuse fix + the
+# ambiguity rule). Pure decision-path test through a session-local SHADOW of
+# Get-Q4ProcessInventory (T35/T38 technique) over TWO REAL live processes: a
+# verified serve.ps1-wrapper powershell (real CIM identity) and a child whose
+# INVENTORY ROW is synthetic - so scan-time CreatedTicks can be (a) unreadable
+# (0) => must BLOCK and touch nothing, and (b) valid-but-different => proven
+# PID reuse => child counted gone, new owner left ALIVE, teardown proceeds.
+# Windows only (needs real CIM wrapper identity).
+if ($isWin) {
+    $fakeServe = Join-Path $root 't40-child-serve.ps1'
+    Set-Content -LiteralPath $fakeServe -Value 'Start-Sleep 300' -Encoding ASCII
+    $wT40 = Start-Process powershell.exe -ArgumentList @('-NoProfile','-File', $fakeServe) -PassThru -WindowStyle Hidden
+    $xT40 = Start-Process powershell.exe -ArgumentList @('-NoProfile','-File', $fakeServe) -PassThru -WindowStyle Hidden
+    Start-Sleep -Milliseconds 600
+    $origGPI40 = (Get-Item Function:\Get-Q4ProcessInventory).ScriptBlock   # ScriptBlock, not FunctionInfo (see T38)
+    $script:t40W = [int]$wT40.Id; $script:t40X = [int]$xT40.Id; $script:t40Entry = 0; $script:t40Calls = 0
+    function Get-Q4ProcessInventory {
+        $script:t40Calls++
+        if ($script:t40Calls -ge 2) { return @{ Ok = $true; Procs = @(); Reason = '' } }   # final scan: all gone
+        $row = [pscustomobject]@{ Pid = $script:t40X; ParentPid = $script:t40W; Name = 'powershell.exe';
+            ExePath = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
+            CommandLine = ('"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -File "{0}"' -f $fakeServe)
+            CreatedTicks = $script:t40Entry }
+        return @{ Ok = $true; Procs = @($row); Reason = '' }
+    }
+    $st40 = $null
+    $parW = $null
+    try { $parW = [int](Get-CimInstance Win32_Process -Filter "ProcessId=$($wT40.Id)" -ErrorAction Stop).ParentProcessId } catch { }
+    if ($parW -and $parW -gt 0) {
+        $st40 = New-TestState @{ owner_pid = $parW; owner_ticks = (Get-Q4Ticks $parW);
+                                 serve_pid = [int]$wT40.Id; serve_ticks = $wT40.StartTime.ToUniversalTime().Ticks;
+                                 server_pid = 0; server_ticks = [long]0 }
+    } else { $st40 = New-TestState @{ serve_pid = [int]$wT40.Id; serve_ticks = $wT40.StartTime.ToUniversalTime().Ticks;
+                                      server_pid = 0; server_ticks = [long]0 } }   # owner fallback = harness pid
+    Write-Q4State $st40
+    $rd40 = Read-Q4State
+    try {
+        # a) scan CreatedTicks = 0: identity UNPROVABLE - block, preserve, touch NOTHING
+        $script:t40Entry = 0; $script:t40Calls = 0
+        $ta = Invoke-Q4VerifiedTeardown -State $rd40.State
+        $aAlive = (-not $wT40.HasExited) -and (-not $xT40.HasExited)
+        if ($ta.Result -eq 'blocked' -and $ta.Reasons -match 'creation time unreadable' -and $aAlive) {
+            Ok 'T40a-unreadable scan row: BLOCKED, state preserved, neither wrapper nor child signalled'
+        } else { Ko 'T40a-unreadable' ("result=$($ta.Result) reasons=$($ta.Reasons -join ';') alive=$aAlive") }
+        # b) scan row valid but DIFFERENT from the live handle time: proven PID reuse -
+        #    old child counts as gone, the new owner is NOT killed, teardown proceeds
+        #    (wrapper killed under its held handle, final scan clean) -> exit clean.
+        $script:t40Entry = $xT40.StartTime.ToUniversalTime().Ticks + 50000000   # +5 s: valid, clearly different
+        $script:t40Calls = 0
+        $tb = Invoke-Q4VerifiedTeardown -State $rd40.State
+        $xUntouched = -not $xT40.HasExited
+        $wKilled = $wT40.WaitForExit(5000)
+        if ($tb.Result -eq 'clean' -and ($tb.Stopped -match 'pid reused') -and $xUntouched -and $wKilled) {
+            Ok 'T40b-valid-different scan row: proven reuse -> child gone, new owner untouched, teardown clean'
+        } else { Ko 'T40b-reuse' ("result=$($tb.Result) stopped=$($tb.Stopped -join ';') xAlive=$xUntouched wGone=$wKilled") }
+    } finally {
+        Set-Item Function:\Get-Q4ProcessInventory $origGPI40
+        try { if (-not $xT40.HasExited) { $xT40.Kill() } } catch { }
+        try { if (-not $wT40.HasExited) { $wT40.Kill() } } catch { }
+        $xT40.Dispose(); $wT40.Dispose()
+        Remove-Item Variable:\script:t40W, Variable:\script:t40X, Variable:\script:t40Entry, Variable:\script:t40Calls -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $script:Q4State -Force -ErrorAction SilentlyContinue
+    }
+} else { Sk 'T40-killpass' 'real-CIM wrapper identity requires Windows' }
 
 # ---------------------------------------------------------------------------
 # T10: the PINNED manifest itself (checked in a child WITHOUT the test override)

@@ -132,7 +132,14 @@ number below as an initial value to measure.
   the root block the wrapper kill too - orphaning is never "stopped". Every kill is
   confirmed by a waited exit; the final strict scan must prove nothing of this tree
   remains before state is removed. Ambiguity at any step => refusal or blocked, state
-  preserved, never a guess. With NO state, "not running" is claimed only when the tree is
+  preserved, never a guess. In the own-descendant kill pass a LIVE pid whose creation time
+  differs from its scan row - only when BOTH times are readable and non-zero - PROVES the
+  scanned child exited and Windows reused its PID (typical after the graceful flush frees
+  the helper/wrapper/conhost PIDs): the new owner is NOT signalled and the old child counts
+  as gone - no false block (real-host finding 2026-12-05; fixtures T40a/b). An UNREADABLE
+  handle or scan time stays AMBIGUOUS: nothing signalled, BLOCKED, state preserved. The
+  final strict scan still blocks if anything of this tree provably or
+  ambiguously remains under the same lock. With NO state, "not running" is claimed only when the tree is
   provably empty: own processes under the root AND llama-servers with an unreadable path
   or argv (unattributable - a possible server of this tree) all REFUSE; only a readable
   image path outside the root proves a process foreign (`Get-Q4LlamaAttribution`).
@@ -156,9 +163,9 @@ number below as an initial value to measure.
   `GGML_NO_TELEMETRY=1`. (b12973 has no telemetry code in `common/` - the guard exists for
   any future binary swap.)
 - **Disk prompt cache: none on the default track**: with `QWEN4_BIN` unset/`b12973` no cache
-  flags are sent; there is nothing to flush, which is why `stop` is a verified hard-kill.
-  In-flight requests are lost; stated, not hidden. The `qdc` track changes this - see
-  "Binary tracks" below (and its stop caveat).
+  flags are sent; there is nothing to flush, which is why `stop` is a verified hard-kill
+  (no flush line). In-flight requests are lost; stated, not hidden. The `qdc` track adds a
+  bounded graceful `CTRL_BREAK` flush before the same kill backstop - see "Binary tracks".
 - **No firewall rules, no scheduled tasks, no power settings** - no switches for them at
   all. (Production's power-limit boot task keeps running untouched; this deployment neither
   depends on it nor changes it.)
@@ -307,19 +314,38 @@ qdc specifics (flag names verified in that source: `common/arg.cpp` `-cdisk/--ca
   `12973` check) and probe `--cache-disk`/`--cache-disk-max-size` in `--help`.
 * Cache entries contain **prompt text in clear** (same caution as `logs\`), and the fork's
   `has_better`/LoRA caveats apply (FORK.md). Do not promote qdc numbers to production.
-* **stop is still a verified hard-kill** — the qdc cache is NOT flushed on stop. The kill is
-  `lifecycle.ps1:308` (`$o.Proc.Kill()`, used for the recorded server at `:314-317`);
-  production's flush works by sending `CTRL_BREAK` to the server's console
-  (`win/Launcher.cs:105-117`), machinery qwen4 never inherited (see "Why production ... not
-  copied"), and `stop.ps1` is outside this change. Consequences: entries already evicted from
-  RAM to disk survive restarts (that IS the fork's runtime write), but the shutdown save —
-  production measured ~5.8 GiB / ~10 s — never runs here; the freshest state is lost each
-  stop. Smallest seen option (NOT implemented, per brief): in `stop`, when the recorded
-  server's exe is under `llama-qdc`, `FreeConsole` + `AttachConsole(server_pid)` +
-  `GenerateConsoleCtrlEvent(CTRL_BREAK, 0)` (the fork's Windows handler maps CTRL_C/BREAK to
-  a graceful exit that saves the cache, `tools/server/server.cpp:382-385` — the qdc child
-  already has its own hidden console from `Q4Launch.cs:296`'s `CREATE_NO_WINDOW`), bounded
-  wait, then the existing verified kill as backstop. ~20 lines in stop.ps1 + README.
+* **Graceful stop (flush) IS implemented on this track** (2026-12-05): `Q4Launch.cs` creates
+  the server in its OWN hidden console (`CREATE_NEW_CONSOLE` + `CREATE_NEW_PROCESS_GROUP` +
+  `STARTF_USESHOWWINDOW`/SW_HIDE - production `Launcher.cs` uses the same console design,
+  kept here because the qdc shutdown save needs an attachable console), and the NEW
+  `Q4Launch.exe stop <pid> <ticks>` verb is a SEPARATE sender process: it re-verifies
+  creation ticks on an open handle (exit 3 mismatch, 4 failure - while the handle is held
+  the PID cannot be reused, so this anchors the send), then `FreeConsole` +
+  `AttachConsole(pid)` + `SetConsoleCtrlHandler(NULL,TRUE)` +
+  `GenerateConsoleCtrlEvent(CTRL_BREAK, pid)` - the sender itself is spawned
+  `CREATE_NO_WINDOW`, so it never even transiently shares the stopping shell's console, and
+  the event targets the server's OWN process group (never group 0) and is sent EXACTLY
+  ONCE (a second one makes llama-server exit without saving). `stop.cmd` default: after ALL
+  existing identity + suspect checks pass AND the verified live image is the `llama-qdc`
+  exe, send, then wait on the verified handle (120 s; 300 s for ctx >= 524288 read from the
+  live argv, or when ctx is unknown), then the UNCHANGED verified kill pass runs as the
+  backstop (an exited server counts as stopped). The wait is INTERRUPTIBLE: the holder
+  creates a named event `Local\ModelServe-Qwen4-flush-abort-<run_token>` before the send;
+  a concurrent `stop.cmd -Immediate` pokes it between bounded mutex retries, the holder
+  wakes and runs the verified kill itself under its own lock (only the mutex holder ever
+  signals - a second CTRL_BREAK is structurally impossible; the lock-free state read that
+  names the event decides nothing). Reporting is observation-only, never inferred from an
+  exit: CONFIRMED requires self-exit AFTER the signal **plus** a disk-cache save line
+  appended to `server.err.log` (`save: saved prompt with N tokens to disk` - emitted by
+  the fork's `flush_to_disk -> save_to_disk`, verified in the pinned source); a bare
+  self-exit reports `exited - save NOT VERIFIED`; an interrupted window reports ABORTED;
+  send failure/timeout UNCONFIRMED. Completion is claimed only by the clean/blocked
+  result line, so a blocked teardown never reads as "backstop completed".
+  `stop.cmd -Immediate` skips the flush entirely; start's failure cleanup, aborted boots
+  and the ladder (`q4-ladder.ps1` always passes `-Immediate`) stay instant kills, and
+  b12973 boots (image never under `llama-qdc`) behave exactly as before. The fork's Windows
+  handler maps CTRL_C/BREAK to the cache-saving graceful exit
+  (`tools/server/server.cpp:382-385`). Fixture tests T39a-f pass (suite 181/0/0, 2026-12-05); real qdc stop confirmed (ladder/RESULTS.md).
 * **stop/teardown does not need `QWEN4_BIN`** in the stopping shell: both candidate exe dirs
   and `<root>\cache` join the managed-path guards (`Get-Q4ManagedPaths`) and attribution is
   root-based, so a qdc-path server is always OURS (T37i). `install.cmd` always targets
@@ -344,6 +370,7 @@ Flag *names/semantics* were checked against `common/arg.cpp` at the pinned b1297
 | `-np, --parallel` | 1 (pinned) | one slot; no concurrency surprises | pinned, not overridable |
 | `--load-mode` | `mmap` | lazy paging of 47.4 GiB from NTFS; `--mmap/--no-mmap` no longer exist in this build | flag verified in b12973; behaviour unvalidated |
 | `--spec-type` | `none` | MTP off: no draft-KV allocation on top of the weights (this build's default is also none — sent explicitly so the record line is provable) | flag verified; off-state asserted |
+| `-SpecType draft-mtp` (serve/start/ladder) | default `none` | MTP opt-in: argv becomes `--spec-type draft-mtp --spec-draft-n-max <-SpecNMax 1..8, default 2>`, `-BackendSampling` adds `-bs` (all three names verified in `qwen4-build` `src/common/arg.cpp`); the record shows `SPEC=draft-mtp:nN[+bs]` and the qdc **disk prompt cache is forced OFF** (restore with a draft is untested); no other `--spec-draft-*` passthrough exists | flags verified; boot behaviour untested (ladder `mtp-test.ps1` only) |
 | `-ngl` | 99 | offload until the cards are full, remainder stays CPU/mmap | unvalidated (may thrash) |
 | `--tensor-split` | not sent | equal default until `--list-devices` order and layer sizes are re-derived for Qwen4 | deferred |
 | `-ot` | not sent | per-block pins are a tuning step after the first successful boot | deferred |
@@ -378,10 +405,10 @@ Flag *names/semantics* were checked against `common/arg.cpp` at the pinned b1297
   complex stop for nothing to flush. Here, a verified hard-kill with the identity rules above
   is the smaller and safer mechanism. `Q4Launch.cs` is a NEW minimal helper (suspended
   create + kill-on-close job + identity publication + resume gate), NOT a copy of
-  `Launcher.cs` - no console-control code is inherited. **Update (qdc track):** the disk cache
-  arrived without the graceful path - stop still hard-kills (see "Binary tracks" for the
-  consequence and the smallest fix seen); re-designing the graceful stop stays deliberately
-  out of scope.
+  `Launcher.cs` - no console-control code was inherited originally. **Update (2026-12-05,
+  qdc track):** the graceful flush is now implemented with its OWN minimal machinery -
+  hidden dedicated console + separate `Q4Launch.exe stop` sender (see "Binary tracks",
+  T39); production's launcher design itself is still not copied.
 - Production's installer downloads **b11034 / CUDA 13.4** and copies models from
   `\\wsl.localhost\...\~/.models` with a **size-only** check ("a truncation check, not a
   hash"). Qwen4 needs b12973, and size-only promotion of 47 GiB files is exactly the blind
@@ -415,9 +442,14 @@ quarantine or AV interference is observed, STOP and report - never work around
 protection. **Reviewers re-running this suite must keep the same constraint.** Existing
 model downloads are never touched.
 
-Last run **2026-12-04 on the Windows host (Windows PowerShell 5.1.26100): 139 passed, 0 failed,
+**2026-12-05 (graceful stop):** suite 181 passed, 0 failed; scripts deployed; real qdc
+boot -> `stop.cmd` -> `flush: CONFIRMED`.
+
+Latest run: **2026-12-05, 192 passed, 0 failed, 0 skipped**. Earlier full description (run of 2026-12-04):
+
+Run of **2026-12-04 on the Windows host (Windows PowerShell 5.1.26100): 139 passed, 0 failed,
 0 skipped**, executed DIRECTLY from the UNC source
-`\\wsl.localhost\Ubuntu-26.04\home\naz\Projects\ModelServe\qwen4\win\tests\run-tests.ps1`
+`\\wsl.localhost\<distro>\<repo>\qwen4\win\tests\run-tests.ps1`
 (not a copied scratch dir). Fixture roots and all compiler TEMP/TMP stayed under unique
 `C:\ModelServe\qwen4-test-scratch` children (Norton-exempt); the repo,
 `C:\ModelServe\win` and the actively-downloading `C:\ModelServe\qwen4\models` were NOT
@@ -432,7 +464,8 @@ MODELS_JSON/SKIP_ASSETS/CIM_FAIL`), inert unless `QWEN4_TESTS_RUNNING=1`.
   passes it
 - T2 flag-probe matcher (substring traps: `--mmap` must not match `--mmap-x`)
 - T3/T3b dry-run record line + argv contract (`-np 1`, `--load-mode mmap`, `--spec-type none`,
-  no cache/spec/KV-draft/mmap-flag leakage)
+  no cache/spec/KV-draft/mmap-flag leakage); T3c-f + T37j/k MTP opt-in (`draft-mtp` flag pair
+  and `-bs` in argv, record `SPEC=`, bad values die in the binder, qdc disk cache forced off)
 - T4 telemetry fail-closed (refuses, and never prints the token value)
 - T5 bind/auth policy (keyword binds refused; non-loopback needs `QWEN4_API_KEY`; secret never
   in output; production `LLAMA_API_KEY` never surfaces)
@@ -559,6 +592,17 @@ MODELS_JSON/SKIP_ASSETS/CIM_FAIL`), inert unless `QWEN4_TESTS_RUNNING=1`.
   `-NoCacheDisk` (serve and via start) drops the flags; `-CacheRam 0` on qdc is refused
   (fork constraint); unknown `QWEN4_BIN` values die in config for serve AND start with no
   argv printed; and stop attributes a `llama-qdc`-path server as OURS with `QWEN4_BIN` unset.
+- **T39 graceful qdc stop** (2026-12-05, added; NOT yet run on the host): sender identity
+  (wrong ticks -> exit 3, nothing sent, child alive); recipient scope (CTRL_BREAK reaches
+  ONLY the verified server's dedicated console + own group: fixture marker + clean exit 0,
+  sender/wrapper/unrelated console process untouched); flush CONFIRMED only with log
+  evidence - a qdc-path fixture that self-exits AND appends the fork's save line
+  (`server-slot-sched.cpp` format) to server.err.log; UNCONFIRMED via a signal-ignoring
+  chain (bounded wait -> unchanged verified kill); ABORTED when a concurrent
+  `stop -Immediate` interrupts an in-flight flush window and the kill completes in seconds
+  (T39f); `-Immediate` never sends (T27c additionally asserts b12973 stays
+  flush-silent). Needs `stop.ps1 -Immediate`, the `QWEN4_TEST_FLUSH_WAIT_MS` seam and the
+  redeployed `Q4Launch.exe` (stop verb) - old helper exits 4 -> unconfirmed -> kill.
 
 Not covered (needs a real boot): anything that execs the REAL `llama-server.exe`, health-poll
 behaviour against the real server, mmap paging, actual VRAM, real `--version`/`--help` output
@@ -622,8 +666,9 @@ formats, and the install E2E path against the genuine (not fixture-built) pinned
   download (it does not fit this box's VRAM any better than Q6_K — 2 shards,
   `38232743776` + `21760487616`).
 - **MTP draft** (`MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf`, 1.87 GiB): re-enable speculation only
-  after the base boot is measured, as an explicit `-Spec` experiment (this profile pins
-  `--spec-type none`; the passthrough ban exists to keep the record honest).
+  after the base boot is measured, as an explicit `-SpecType draft-mtp` experiment (default
+  profile pins `--spec-type none`; the draft-passthrough ban — only `--spec-draft-n-max`
+  survives — exists to keep the record honest).
 - Longer-context ladder and, if it ever earns it, a qwen4 `PROFILES.md` mirroring the
   production one. Disk cache: available NOW on the `qdc` track ("Binary tracks"); what is
   still missing is the save-time cost model for this shape (production: 0.93-0.96 s/GiB

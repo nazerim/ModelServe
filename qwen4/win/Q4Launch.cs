@@ -1,7 +1,9 @@
 // qwen4/win/Q4Launch.cs - minimal native-launch helper for the ISOLATED Qwen4 deployment.
 //
-// NOT a copy of production win/Launcher.cs: that one exists to deliver CTRL_BREAK for the
-// disk prompt cache. This deployment has no disk cache; the only jobs here are:
+// Two modes: LAUNCH (one spec-path argument) and STOP (verb 'stop', see STOP MODE below -
+// a SEPARATE short-lived sender process delivering CTRL_BREAK so the qdc disk prompt
+// cache can run its shutdown save). Launch mode is NOT a copy of production
+// win/Launcher.cs; its jobs are:
 //
 //   1. Create the server process SUSPENDED, assigned to a kill-on-close Job Object
 //      ATOMICALLY AT CREATION (STARTUPINFOEX + PROC_THREAD_ATTRIBUTE_JOB_LIST,
@@ -17,7 +19,8 @@
 //      possible even if every script above this helper is gone. If this helper itself
 //      dies, its job handle closes and the kernel kills the child too (fail-closed).
 //
-// Usage:  Q4Launch.exe <specPath>
+// Usage:  Q4Launch.exe <specPath>                    (launch mode)
+//         Q4Launch.exe stop <pid> <creation-ticks>   (stop sender, below)
 // Spec (text, sentinel + key=value, strict):
 //   # qwen4 launch spec v1
 //   wrapper_pid=<int>  wrapper_ticks=<long>   identity of the serve.ps1 process
@@ -34,7 +37,21 @@
 // Ordering invariant: the resume event is created BEFORE the publication file is written,
 // so "pub exists => event exists" - an opener that keys off pub can never race creation.
 //
-// Exit codes: 0..N = child exit code; 2 spec error; 3 wrapper identity mismatch;
+// STOP MODE (clean qdc shutdown; a SEPARATE sender process, never the launcher). The
+// server child runs in its OWN hidden console and its OWN process group (see the
+// CreateProcess flags), so one CTRL_BREAK can be scoped to exactly one recipient:
+//   OpenProcess(pid) -> GetProcessTimes creation-ticks match (while the handle is held
+//   the kernel cannot reuse the PID, so this anchors every later step) -> FreeConsole
+//   (leave the caller's console) -> AttachConsole(pid) (the server's dedicated console)
+//   -> SetConsoleCtrlHandler(NULL, TRUE) (the sender must not kill itself) ->
+//   GenerateConsoleCtrlEvent(CTRL_BREAK, pid). NEVER group 0 and never a shared console.
+//   The event is sent EXACTLY ONCE: a second CTRL_BREAK makes llama-server exit
+//   immediately WITHOUT the cache save. Waiting/kill-backstop are the caller's job
+//   (lifecycle.ps1 waits on its own verified handle).
+// Stop-mode exit codes: 0 = event posted; 3 = identity mismatch (nothing sent);
+// 4 = failure (bad args, handle/console/event - nothing sent or unproven).
+//
+// Launch-mode exit codes: 0..N = child exit code; 2 spec error; 3 wrapper identity mismatch;
 // 4 Win32 failure (child, if created, is killed via job/terminate before exit);
 // 10 wrapper died before resume; 11 wrapper died after resume (child job-killed).
 //
@@ -51,7 +68,10 @@ using System.Text;
 
 static class Q4Launch {
     const uint CREATE_SUSPENDED = 0x00000004;
-    const uint CREATE_NO_WINDOW = 0x08000000;
+    // dedicated hidden console + own process group: the stop verb's CTRL_BREAK can then
+    // be scoped to EXACTLY the server (was CREATE_NO_WINDOW: no attachable console).
+    const uint CREATE_NEW_CONSOLE = 0x00000010;
+    const uint CREATE_NEW_PROCESS_GROUP = 0x00000200;
     const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000;
     const uint INFINITE = 0xFFFFFFFF;
     const uint WAIT_OBJECT_0 = 0;
@@ -64,6 +84,8 @@ static class Q4Launch {
     const uint OPEN_ALWAYS = 4;
     const uint FILE_ATTRIBUTE_NORMAL = 0x80;
     const uint STARTF_USESTDHANDLES = 0x00000100;
+    const uint STARTF_USESHOWWINDOW = 0x00000004;
+    const uint CTRL_BREAK_EVENT = 1;
     const uint FILE_END = 2;
     // FILETIME counts 100ns steps from 1601-01-01; DateTime.Ticks from 0001-01-01.
     // Adding this offset makes GetProcessTimes output equal .NET StartTime.ToUniversalTime().Ticks.
@@ -110,6 +132,14 @@ static class Q4Launch {
     static extern IntPtr GetStdHandle(int n);
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool SetHandleInformation(IntPtr h, uint mask, uint flags);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool AttachConsole(uint pid);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool FreeConsole();
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool SetConsoleCtrlHandler(IntPtr handler, bool add);   // NULL, TRUE = ignore
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GenerateConsoleCtrlEvent(uint ctrlEvent, uint processGroupId);
 
     [StructLayout(LayoutKind.Sequential)]
     struct SECURITY_ATTRIBUTES { public int nLength; public IntPtr lpSecurityDescriptor; public bool bInheritHandle; }
@@ -164,7 +194,10 @@ static class Q4Launch {
     }
 
     static void Fail(int code, string msg) {
-        Console.Error.WriteLine("Q4Launch: " + msg);
+        // try/catch: in stop mode the sender may have already detached its console
+        // (FreeConsole) when it fails - the EXIT CODE is the contract, stderr is only
+        // diagnostic and must never turn into an unhandled exception (wrong exit code).
+        try { Console.Error.WriteLine("Q4Launch: " + msg); } catch { }
         Environment.Exit(code);
     }
 
@@ -181,7 +214,48 @@ static class Q4Launch {
         return h;
     }
 
+    // ---- STOP MODE: verify identity on a held handle, post ONE CTRL_BREAK ------------
+    // See the STOP MODE header. The caller (lifecycle.ps1) re-verified PID+ticks before
+    // spawning this sender, but a stale PID table is exactly what this process exists to
+    // catch: OpenProcess + GetProcessTimes HERE, and the held handle anchors the send -
+    // the kernel cannot reuse the PID while h is open, so AttachConsole/GCE below can
+    // only ever address the verified process and its dedicated console.
+    static void StopSender(string[] args) {
+        uint pid = 0; long ticks = 0;
+        if (args.Length != 3 || !uint.TryParse(args[1], out pid) || pid == 0 ||
+            !long.TryParse(args[2], out ticks) || ticks <= 0)
+            Fail(4, "usage: Q4Launch.exe stop <pid> <ticks> - bad arguments, nothing sent");
+        IntPtr h = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+        if (h == IntPtr.Zero) Fail(4, "stop: cannot open pid " + pid + " win32=" + Marshal.GetLastWin32Error());
+        long c, e, k, u;
+        if (!GetProcessTimes(h, out c, out e, out k, out u)) {
+            int err = Marshal.GetLastWin32Error();
+            CloseHandle(h);
+            Fail(4, "stop: GetProcessTimes(pid " + pid + ") win32=" + err);
+        }
+        if (c + FILETIME_TO_DATETIME_TICKS != ticks) {
+            CloseHandle(h);
+            Fail(3, "stop: pid " + pid + " creation time mismatch (PID reuse?) - nothing sent");
+        }
+        FreeConsole();                       // detach from the CALLER's console first
+        if (!AttachConsole(pid)) {           // attach ONLY to the server's dedicated console
+            int err = Marshal.GetLastWin32Error();
+            CloseHandle(h);
+            Fail(4, "stop: AttachConsole(pid " + pid + ") win32=" + err + " - no dedicated console, nothing sent");
+        }
+        SetConsoleCtrlHandler(IntPtr.Zero, true);            // the sender itself never receives it
+        bool sent = GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, pid);  // its OWN group only; ONCE
+        int evErr = Marshal.GetLastWin32Error();
+        FreeConsole();
+        CloseHandle(h);
+        if (!sent) Fail(4, "stop: GenerateConsoleCtrlEvent(CTRL_BREAK," + pid + ") win32=" + evErr);
+        Environment.Exit(0);                 // event posted; waiting is the caller's job
+    }
+
     static void Main(string[] args) {
+        // STOP MODE dispatch BEFORE anything else: no child is created here, so the
+        // handle hygiene and spec machinery below do not apply.
+        if (args.Length > 0 && args[0] == "stop") { StopSender(args); return; }
         // Handle hygiene: this process inherited its wrapper's std handles, which are
         // inheritable. Clear that flag FIRST so the CreateProcess(bInheritHandles=TRUE)
         // below can only ever pass the three handles we explicitly mark (child's logs
@@ -190,7 +264,7 @@ static class Q4Launch {
             IntPtr h = GetStdHandle(n);
             if (h != IntPtr.Zero && h != new IntPtr(-1)) SetHandleInformation(h, 1 /*HANDLE_FLAG_INHERIT*/, 0);
         }
-        if (args.Length != 1) Fail(2, "usage: Q4Launch.exe <specPath>");
+        if (args.Length != 1) Fail(2, "usage: Q4Launch.exe <specPath> | Q4Launch.exe stop <pid> <ticks>");
         string wrapperPidS = null, wrapperTicksS = null, exe = null, cwd = null,
                outLog = null, errLog = null, pub = null, eventName = null, pubDelayS = null, createDelayS = null;
         var argv = new System.Collections.Generic.List<string>();
@@ -289,13 +363,20 @@ static class Q4Launch {
 
             var si = new STARTUPINFOEX();
             si.StartupInfo.cb = Marshal.SizeOf(typeof(STARTUPINFOEX));
-            si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+            // dedicated console, HIDDEN (SW_HIDE): gives the stop verb an attachable
+            // console owned by this process alone. std handles stay redirected below.
+            si.StartupInfo.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+            si.StartupInfo.wShowWindow = 0;   // SW_HIDE
             si.StartupInfo.hStdInput = hIn; si.StartupInfo.hStdOutput = hOut; si.StartupInfo.hStdError = hErr;
             si.lpAttributeList = attrList;
             PROCESS_INFORMATION pi;
-            // EXTENDED_STARTUPINFO_PRESENT(0x80000) | CREATE_SUSPENDED | CREATE_NO_WINDOW
+            // EXTENDED_STARTUPINFO_PRESENT(0x80000) | CREATE_SUSPENDED | CREATE_NEW_CONSOLE
+            // | CREATE_NEW_PROCESS_GROUP (replaces CREATE_NO_WINDOW, which left the child
+            // with no attachable console so a graceful qdc stop could not deliver
+            // CTRL_BREAK; the job/identity/publication protocol is unchanged)
             bool created = CreateProcessW(exe, sb.ToString(), IntPtr.Zero, IntPtr.Zero, true,
-                    0x00080000u | CREATE_SUSPENDED | CREATE_NO_WINDOW, IntPtr.Zero, cwd, ref si, out pi);
+                    0x00080000u | CREATE_SUSPENDED | CREATE_NEW_CONSOLE | CREATE_NEW_PROCESS_GROUP,
+                    IntPtr.Zero, cwd, ref si, out pi);
             int createErr = Marshal.GetLastWin32Error();
             gj.Free();
             DeleteProcThreadAttributeList(attrList);

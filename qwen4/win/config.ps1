@@ -21,7 +21,7 @@
   safe on this box (47.4 GiB of weights vs 36 GiB of VRAM => lazy mmap, small ctx, 1 slot,
   MTP off, no disk cache). None of them is measured yet - see README.md.
   QWEN4_BIN selects the binary track: '' or 'b12973' (default, today's exact behaviour and
-  argv) or 'qdc' (fork build b12988 + disk-cache-32303, commit 4f7b45dbf, under <root>\llama-qdc
+  argv) or 'qdc' (fork build b12988 + disk-cache-32303, commit df22210ee, under <root>\llama-qdc
   with the disk prompt cache ON) - any other value is refused. See README.md "Binary tracks".
 #>
 
@@ -71,13 +71,13 @@ function Initialize-Q4Deployment {
     $script:Q4Root     = $canon
 
     # ---- binary track (env QWEN4_BIN, exact allowlist: '' | 'b12973' | 'qdc') ----
-    # qdc = llama.cpp b12988 + fork disk-cache-32303 (commit 4f7b45dbf with KV streaming stages A and M2, source
+    # qdc = llama.cpp b12988 + fork disk-cache-32303 (commit df22210ee with KV streaming stages A and M2 + compact indexer, source
     # C:\ModelServe\qwen4-build\src, staged by hand into <root>\llama-qdc alongside its
     # CUDA DLLs). It stays UNDER the deployment root so the reparse guards, managed-path
     # set and stop's under-root attribution work for it exactly as for b12973 - and stop
     # keeps working even when the stopping shell has no QWEN4_BIN set. Any other value is
     # refused (fail closed, nothing written). '' / 'b12973' keep today's behaviour byte-for-byte.
-    $script:Q4QdcCommit = '4f7b45dbf'
+    $script:Q4QdcCommit = 'df22210ee'
     $binKind = if ($env:QWEN4_BIN) { ("" + $env:QWEN4_BIN).Trim().ToLowerInvariant() } else { '' }
     if ($binKind -eq '') { $binKind = 'b12973' }
     if ($binKind -ne 'b12973' -and $binKind -ne 'qdc') {
@@ -179,6 +179,7 @@ function Initialize-Q4Deployment {
     if ($env:QWEN4_TEST_MODELS_JSON) { $script:Q4TestSeamsActive += 'QWEN4_TEST_MODELS_JSON' }
     if ($env:QWEN4_TEST_SKIP_ASSETS) { $script:Q4TestSeamsActive += 'QWEN4_TEST_SKIP_ASSETS' }
     if ($env:QWEN4_TEST_CIM_FAIL)    { $script:Q4TestSeamsActive += 'QWEN4_TEST_CIM_FAIL' }
+    if ($env:QWEN4_TEST_FLUSH_WAIT_MS) { $script:Q4TestSeamsActive += 'QWEN4_TEST_FLUSH_WAIT_MS' }
     if ($script:Q4TestSeamsActive.Count -and $env:QWEN4_TESTS_RUNNING -ne '1') {
         Write-Host ("refusing: test seams set in a normal run: " + ($script:Q4TestSeamsActive -join ', ')) -ForegroundColor Red
         Write-Host '  tests set QWEN4_TESTS_RUNNING=1; real boots must not use seams.' -ForegroundColor Red
@@ -221,6 +222,10 @@ function Get-Q4ValueRefusal {
         'Batch'    { if (([int]$Value) -lt 0 -or ([int]$Value) -gt 65536) { return "Batch $Value outside 0..65536" }; return '' }
         'Ubatch'   { if (([int]$Value) -lt 0 -or ([int]$Value) -gt 65536) { return "Ubatch $Value outside 0..65536" }; return '' }
         'Timeout'  { if (([int]$Value) -lt 5 -or ([int]$Value) -gt 7200) { return "TimeoutSec $Value outside 5..7200" }; return '' }
+        'SpecType' { if (@('none', 'draft-mtp') -notcontains ("" + $Value)) { return "SpecType '$Value' outside {none, draft-mtp}" }; return '' }
+        'SpecNMax' { $v = [int]$Value
+                     if ($v -lt 1 -or $v -gt 8) { return "SpecNMax $v outside 1..8" }
+                     return '' }
         default {
             if ($null -eq $Value -or ("" + $Value) -eq '') { return '' }   # '' = not set
             $pat = $script:Q4ArgPatterns[$Name]

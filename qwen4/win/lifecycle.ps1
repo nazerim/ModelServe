@@ -16,7 +16,10 @@
       wrapper/helper means the KERNEL kills the child (no orphans, no inferred kills).
     * Invoke-Q4VerifiedTeardown is the SINGLE fail-closed stop/cleanup implementation
       used by stop.cmd AND start's failure path: exact PID+ticks+image+argv+parentage
-      before any signal, confirmed waits, state preserved on any ambiguity.
+      before any signal, confirmed waits, state preserved on any ambiguity. Only an
+      explicit stop (-Graceful) of a verified qdc-track server may first send one
+      CTRL_BREAK for the disk-cache shutdown save (bounded wait on the verified
+      handle, kill pass unchanged as backstop); every other path kills immediately.
 #>
 
 # The directory these scripts run from. In production it IS <root>\win; under the test
@@ -200,9 +203,101 @@ function Remove-Q4StateFiles {
     return (-not (Test-Path -LiteralPath $script:Q4State))
 }
 
+# ---- graceful-stop sender (helper 'stop' verb, run as a separate process) ----
+# Delivers ONE CTRL_BREAK to the recorded server through Q4Launch.exe's stop verb:
+# the sender re-verifies creation ticks on its own handle and attaches ONLY to the
+# server's dedicated hidden console, targeting the server's OWN process group
+# (see Q4Launch.cs STOP MODE). Spawned with CREATE_NO_WINDOW: it never shares the
+# stopping shell's console, not even transiently. Bounded wait (30 s); a hung sender
+# is killed and treated as NOT sent. Returns @{ Sent; Code; Text } - Code: 0 sent |
+# 3 identity mismatch | 4 failure (or -1: harness-side). Never waits on the target,
+# never kills: the caller holds the verified handle and owns the timeout + backstop.
+function Send-Q4BreakSignal {
+    param([int]$ProcId, [long]$Ticks)
+    $r = @{ Sent = $false; Code = -1; Text = '' }
+    if ($ProcId -le 0 -or $Ticks -le 0) { $r.Text = 'no recorded identity to signal'; return $r }
+    if (-not (Test-Path -LiteralPath $script:Q4Helper)) { $r.Text = "helper exe absent: $script:Q4Helper"; return $r }
+    $bad = @(Get-Q4ReparseOffenders -Paths @($script:Q4Helper))
+    if ($bad.Count) { $r.Text = ('helper compromised: ' + ($bad -join ', ')); return $r }
+    $p = $null
+    try {
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $script:Q4Helper
+        $psi.Arguments = 'stop ' + $ProcId + ' ' + $Ticks
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardError = $true
+        $psi.CreateNoWindow = $true
+        $p = [System.Diagnostics.Process]::Start($psi)
+        if (-not $p.WaitForExit(30000)) {
+            try { $p.Kill() } catch { }
+            $r.Text = 'sender did not finish within 30 s - assumed NOT sent'
+            return $r
+        }
+        $r.Code = $p.ExitCode
+        $r.Text = $(try { ($p.StandardError.ReadToEnd() -replace '\s+$', '') } catch { '' })
+        $r.Sent = ($r.Code -eq 0)
+    } catch { $r.Text = ('sender failed: ' + $_.Exception.Message) }
+    finally { if ($p) { $p.Dispose() } }
+    return $r
+}
+
+# Byte offsets of the server logs, captured BEFORE the flush signal (evidence window).
+# $null per file when the size cannot be read (that log then contributes no evidence).
+function Get-Q4LogOffsets {
+    $o = @{}
+    foreach ($n in @('server.out.log', 'server.err.log')) {
+        $p = Join-Path $script:Q4Logs $n
+        $len = $null
+        try { $len = $(if (Test-Path -LiteralPath $p) { (Get-Item -LiteralPath $p).Length } else { 0 }) } catch { $len = $null }
+        $o[$n] = $len
+    }
+    return $o
+}
+
+# First disk-cache SAVE line APPENDED to a server log after $Offsets, else ''. The qdc
+# fork's shutdown flush runs server_prompt_cache::flush_to_disk -> save_to_disk, which
+# logs "save: saved prompt with N tokens to disk, ..." (server-slot-sched.cpp, verified
+# in the pinned fork source) - the same line runtime eviction writes, hence APPENDED
+# ONLY: a self-exit with a new save line is evidence the shutdown save ran; without one
+# the save is NOT VERIFIED (never claim it from the exit alone).
+function Get-Q4FlushSaveLine {
+    param($Offsets)
+    foreach ($n in @('server.err.log', 'server.out.log')) {
+        $p = Join-Path $script:Q4Logs $n
+        if (-not (Test-Path -LiteralPath $p)) { continue }
+        if (@(Get-Q4ReparseOffenders -Paths @($p)).Count) { continue }   # never read a compromised file
+        $start = $Offsets[$n]
+        if ($null -eq $start) { continue }
+        $tail = ''
+        try {
+            $fs = [System.IO.File]::Open($p, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+            try {
+                if ($fs.Length -gt $start) {
+                    $null = $fs.Seek($start, [System.IO.SeekOrigin]::Begin)
+                    $sr = New-Object System.IO.StreamReader($fs, [System.Text.Encoding]::UTF8, $true)
+                    $tail = $sr.ReadToEnd()
+                }
+            } finally { $fs.Dispose() }
+        } catch { continue }
+        foreach ($line in ($tail -split "`r?`n")) {
+            if ($line -match 'save: saved prompt with \d+ tokens to disk') { return $line.Trim() }
+        }
+    }
+    return ''
+}
+
 # ---- THE unified fail-closed teardown (stop.cmd AND start failure cleanup) ------
 # Caller MUST hold the shared mutex and pass a schema-valid state hashtable.
-# Returns @{ Result='clean'|'blocked'|'refused'; Reasons=@(); Stopped=@() }.
+# -Graceful: ONLY for a normal explicit stop of a verified qdc-track server - may
+# first send ONE CTRL_BREAK (Send-Q4BreakSignal) and wait a bounded flush window on
+# the verified handle so the qdc disk-cache shutdown save can run; the kill pass then
+# runs UNCHANGED (a server that exited by itself counts as stopped). Without the
+# switch (start failure cleanup, abort paths, ladder -Immediate) nothing is signalled
+# before the kill - today's exact behaviour, and b12973 never takes the flush path.
+# Returns @{ Result='clean'|'blocked'|'refused'; Reasons=@(); Stopped=@();
+#            Flush='skipped'|'confirmed'|'exited'|'aborted'|'unconfirmed';
+#            FlushDetail=''; Notes=@() }.  'confirmed' additionally requires a save line
+#            appended to the server log after the signal - exit alone never claims it.
 #   clean   - every recorded/own process provably gone; caller MAY remove state.
 #   blocked - a kill was attempted but not confirmed, or the final scan is ambiguous.
 #   refused - identity/parentage/inventory could not be proven; NOTHING was signalled.
@@ -211,8 +306,8 @@ function Remove-Q4StateFiles {
 # this tree's own helper/serve children are ever signalled, each via a handle whose
 # creation ticks were verified first.
 function Invoke-Q4VerifiedTeardown {
-    param([hashtable]$State)
-    $res = @{ Result = 'refused'; Reasons = @(); Stopped = @() }
+    param([hashtable]$State, [switch]$Graceful)
+    $res = @{ Result = 'refused'; Reasons = @(); Stopped = @(); Flush = 'skipped'; FlushDetail = ''; Notes = @() }
     $port = [int]$State['port']
     $inv = Get-Q4ProcessInventory
     if (-not $inv.Ok) { $res.Result = 'blocked'; $res.Reasons += ("process inventory unreadable: " + $inv.Reason); return $res }
@@ -244,12 +339,14 @@ function Invoke-Q4VerifiedTeardown {
     }
     # server: name + under-root image + serving argv on the recorded port + parentage
     $serverOk = ($s.State -eq 'ok')
+    $serverCmd = ''
     if ($serverOk) {
         $si = Get-Q4ProcInfo ([int]$State['server_pid'])
         $par = if ($wrapperOk) { Test-Q4DescendantOf ([int]$State['server_pid']) ([int]$State['serve_pid']) } else { 'no' }
         if ($si.Status -ne 'ok') { $serverOk = $false; $res.Reasons += 'server identity became unreadable mid-verification - ambiguous' }
         else {
             $c = $si.Info
+            $serverCmd = "" + $c.CommandLine
             if ($c.Name -ne 'llama-server.exe' -or -not (Test-Q4PathUnderRoot ("" + $c.ExecutablePath)) -or
                 -not (Test-Q4ServingArgv ("" + $c.CommandLine) $port)) {
                 $serverOk = $false
@@ -312,6 +409,83 @@ function Invoke-Q4VerifiedTeardown {
     }
     if ($res.Reasons.Count) { if ($w.Proc) { $w.Proc.Dispose() }; if ($s.Proc) { $s.Proc.Dispose() }; return $res }
 
+    # ---- graceful qdc flush (ONLY an explicit stop with -Graceful) -----------------
+    # Every identity + suspect check above passed. If the LIVE image of the recorded,
+    # verified server is the qdc fork exe (root-based: the stopping shell may not have
+    # QWEN4_BIN set), send ONE CTRL_BREAK through the helper's stop verb and wait on
+    # the verified handle $s.Proc (PID cannot be reused while it is held) so the
+    # fork's disk-cache shutdown save can complete. ctx (bigger cache, longer save)
+    # comes from the already-read live argv; unknown ctx waits the longer bound.
+    # The wait is INTERRUPTIBLE: a named flush-abort event (scoped to this run_token)
+    # is created BEFORE the send; `stop.ps1 -Immediate` pokes it between bounded mutex
+    # retries (see stop.ps1), this holder wakes and runs the verified kill pass itself.
+    # Only ONE CTRL_BREAK is ever sent (only the mutex holder signals), and kill
+    # decisions stay under this lock. Reporting is observation-only: 'confirmed' =
+    # self-exit AND a save line appended to the server log after the send; 'exited' =
+    # self-exit without log evidence (save NOT VERIFIED); 'aborted' = -Immediate ended
+    # the window; 'unconfirmed' = not sent or wait timeout. The kill pass below then
+    # runs UNCHANGED (an exited server counts as stopped). b12973, a dead recorded
+    # server, or a non-Graceful call never touch this block.
+    if ($Graceful -and $s.State -eq 'ok' -and $serverOk) {
+        $img = "" + $si.Info.ExecutablePath
+        $qdc = ("" + $script:Q4BinQdc).TrimEnd('\')
+        if ($img -and $img.StartsWith($qdc + '\', [StringComparison]::OrdinalIgnoreCase) -and
+            $img -imatch 'llama-server\.exe$') {
+            $waitMs = 300000
+            $mCtx = [regex]::Match($serverCmd, '(?<=\s)(-c|--ctx-size)\s+(\d+)')
+            if ($mCtx.Success -and [long]$mCtx.Groups[2].Value -lt 524288) { $waitMs = 120000 }
+            if ($env:QWEN4_TESTS_RUNNING -eq '1' -and $env:QWEN4_TEST_FLUSH_WAIT_MS) {   # test seam
+                $tvF = 0
+                if ([int]::TryParse($env:QWEN4_TEST_FLUSH_WAIT_MS, [ref]$tvF) -and $tvF -ge 0) { $waitMs = $tvF }
+            }
+            $abortEv = $null
+            if ($env:OS -eq 'Windows_NT') {
+                try { $abortEv = New-Object System.Threading.EventWaitHandle(
+                    $false, [System.Threading.EventResetMode]::ManualReset,
+                    ("Local\ModelServe-Qwen4-flush-abort-{0}" -f ("" + $State['run_token']))) } catch { $abortEv = $null }
+            }
+            try {
+                $logOff = Get-Q4LogOffsets          # evidence window starts HERE, before the send
+                $f = Send-Q4BreakSignal -ProcId ([int]$State['server_pid']) -Ticks ([long]$State['server_ticks'])
+                if ($f.Sent) {
+                    $wi = -1
+                    # poll: a Process is not a WaitHandle on .NET Framework, so watch both by hand
+                    try {
+                        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+                        while ($true) {
+                            if ($s.Proc.HasExited) { $wi = 0; break }
+                            if ($abortEv) { if ($abortEv.WaitOne(200)) { $wi = 1; break } }
+                            else { Start-Sleep -Milliseconds 200 }
+                            if ($sw.ElapsedMilliseconds -ge $waitMs) { $wi = 258; break }
+                        }
+                    } catch { try { if ($s.Proc.HasExited) { $wi = 0 } } catch { } }
+                    if ($wi -eq 0) {
+                        $xCode = 'unreadable'
+                        try { $xCode = $s.Proc.ExitCode } catch { }
+                        $res.FlushDetail = ("server pid {0} exited on its own after CTRL_BREAK (exit code {1})" -f [int]$State['server_pid'], $xCode)
+                        $saveLine = Get-Q4FlushSaveLine -Offsets $logOff
+                        if ($saveLine) { $res.Flush = 'confirmed'; $res.Notes += ("server log shows the shutdown save after the signal: " + $saveLine) }
+                        else { $res.Flush = 'exited'; $res.Notes += 'no disk-cache save line appeared in the server log after the signal - save NOT VERIFIED' }
+                    }
+                    elseif ($wi -eq 1) {
+                        $res.Flush = 'aborted'
+                        $res.FlushDetail = "flush window ended by an immediate-stop request (abort event)"
+                        $res.Notes += 'stop -Immediate interrupted the flush wait; no save claim; the verified kill pass runs now'
+                    }
+                    else {
+                        $res.Flush = 'unconfirmed'
+                        $res.FlushDetail = "flush window ($([int]($waitMs / 1000)) s) expired with the server still running"
+                        $res.Notes += 'the verified kill pass runs now'
+                    }
+                } else {
+                    $res.Flush = 'unconfirmed'
+                    $res.FlushDetail = "CTRL_BREAK not sent (exit $($f.Code))"
+                    $res.Notes += ("sender: $($f.Text); the verified kill pass runs now")
+                }
+            } finally { if ($abortEv) { $abortEv.Dispose() } }
+        }
+    }
+
     # ---- kill pass: server first, then own descendants, wrapper last ------------
     function Kill-Confirmed($o, [int]$waitMs) {
         # $o = Open-Q4Process result with State ok; handle is the identity anchor.
@@ -344,8 +518,11 @@ function Invoke-Q4VerifiedTeardown {
         if ($kpProc) {
             $ht = $null
             try { $ht = $kpProc.StartTime.ToUniversalTime().Ticks } catch { }
-            $sameInstance = ($null -ne $ht -and [math]::Floor($ht / 10) -eq [math]::Floor([long]$entry.CreatedTicks / 10))
-            if ($sameInstance) {
+            $et = $(if ($entry) { [long]$entry.CreatedTicks } else { [long]0 })
+            # PROOF needs both sides: a readable, non-zero handle time AND a readable,
+            # non-zero scan row. Anything else is AMBIGUOUS and blocks (see elseif below).
+            $bothValid = ($null -ne $ht -and $ht -gt 0 -and $et -gt 0)
+            if ($bothValid -and [math]::Floor($ht / 10) -eq [math]::Floor($et / 10)) {
                 try {
                     if (-not $kpProc.HasExited) { $kpProc.Kill() }
                     if ($kpProc.WaitForExit(5000)) { $res.Stopped += ("own child pid {0}" -f $kp) }
@@ -356,9 +533,27 @@ function Invoke-Q4VerifiedTeardown {
                     if ($ex) { $res.Stopped += ("own child pid {0} (exited)" -f $kp) }
                     else { $res.Result = 'blocked'; $res.Reasons += ("own child pid {0} kill failed: {1}" -f $kp, $_.Exception.Message) }
                 }
-            } else {
+            } elseif (-not $bothValid) {
+                # Identity UNPROVABLE in either direction: the handle read failed/empty, or
+                # the scan row carried no creation time. This is NOT evidence of reuse - it
+                # is ambiguity: nothing is signalled, the teardown BLOCKS and the state is
+                # preserved (as before the real-host fix: an unclassifiable live child must
+                # never be silently walked past).
                 $res.Result = 'blocked'
-                $res.Reasons += ("own child pid {0} creation time drifted between scan and kill - ambiguous, not signalled" -f $kp)
+                $res.Reasons += ("own child pid {0} creation time unreadable (handle={1}, scan row={2}) - ambiguous, not signalled, state preserved" -f `
+                    $kp, $(if ($null -ne $ht) { "" + $ht } else { 'unreadable' }), $et)
+            } else {
+                # Both times valid and DIFFERENT (microsecond precision): the live process
+                # at this pid is provably NOT the scanned child - the child exited while
+                # this (possibly long) teardown ran (verified flush wait included) and the
+                # kernel reused its PID (real-host finding 2026-12-05: helper/wrapper/conhost
+                # PIDs freed at the server's self-exit get recycled before the kill pass;
+                # the old code falsely BLOCKED here and kept server.state). The scan-time
+                # child is gone for this teardown, and the current owner is not ours - it is
+                # NOT signalled (never signal an unverified process). The new owner of the pid is
+                # unverified; the final suspect scan, under the same lock, blocks only on suspects
+                # it can recognise (an unreadable path/argv can be missed - pre-existing limit).
+                $res.Stopped += ("own child pid {0} (child exited, pid reused - new owner untouched)" -f $kp)
             }
             $kpProc.Dispose()
         }

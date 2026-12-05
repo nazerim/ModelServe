@@ -10,15 +10,48 @@
 //   Q4_FIXTURE_EXIT_AFTER_MS   exit by itself after N ms (early-exit / failure paths)
 //   Q4_FIXTURE_EXIT_CODE       exit code for the above (default 3)
 //   Q4_FIXTURE_FAIL_ALLOC      print an allocation-failure line to stderr and exit 1
+//   Q4_FIXTURE_BREAK_MARKER    write this file + exit 0 when CTRL_BREAK arrives
+//                              (graceful-stop surface: stands in for the qdc fork's
+//                              "save the disk cache, then exit" handler)
+//   Q4_FIXTURE_IGNORE_BREAK    '1' = CLAIM the CTRL_BREAK and keep serving (tests the
+//                              wrapper's bounded flush wait + verified kill backstop)
 using System;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 
 static class NativeFixture {
+    delegate bool ConsoleCtrlDelegate(uint ctrlType);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool SetConsoleCtrlHandler(ConsoleCtrlDelegate h, bool add);
+    const uint CTRL_BREAK_EVENT = 1;
+    // rooted in a static field: the GC must never free the native thunk
+    static ConsoleCtrlDelegate fixtureBreakHandler;
+
     static int Main(string[] args) {
+        // graceful-stop surface: installed ONLY when a test asked for it. Other console
+        // events keep default dispatch (return false); CTRL_BREAK either flushes (marker
+        // + clean exit 0, like the fork's shutdown save) or is swallowed (return true).
+        string breakMarker = Environment.GetEnvironmentVariable("Q4_FIXTURE_BREAK_MARKER");
+        bool ignoreBreak = Environment.GetEnvironmentVariable("Q4_FIXTURE_IGNORE_BREAK") == "1";
+        if (!string.IsNullOrEmpty(breakMarker) || ignoreBreak) {
+            fixtureBreakHandler = delegate (uint type) {
+                if (type != CTRL_BREAK_EVENT) { return false; }
+                if (ignoreBreak) { return true; }
+                // stand in for the fork's shutdown save: the SAME log line
+                // server_prompt_cache::flush_to_disk -> save_to_disk emits
+                // (server-slot-sched.cpp), then a clean exit. stderr is captured to
+                // server.err.log by Q4Launch, where stop verifies evidence AFTER the send.
+                try { Console.Error.WriteLine("srv  save: saved prompt with 11 tokens to disk, 0.044 MiB, 'fixture-break.cache'"); } catch { }
+                try { File.WriteAllText(breakMarker, "break-received"); } catch { }
+                Environment.Exit(0);      // "flushed" - clean self-chosen exit
+                return true;              // unreachable
+            };
+            SetConsoleCtrlHandler(fixtureBreakHandler, true);
+        }
         string joined = string.Join(" ", args);
         if (joined.Contains("--version")) { Console.WriteLine("version 12973 (qwen4 test fixture - NOT a real server)"); return 0; }
         if (joined.Contains("--help")) {

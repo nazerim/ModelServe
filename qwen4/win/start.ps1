@@ -8,6 +8,7 @@
       start.cmd -SkipGpuCheck          # knowingly bypass the 512 MiB headroom gate
       set QWEN4_BIN=qdc && start.cmd   # fork build + disk prompt cache (README "Binary tracks")
       start.cmd -NoCacheDisk           # qdc track only: boot without the disk prompt cache
+      start.cmd -SpecType draft-mtp    # MTP opt-in: -SpecNMax 1..8 (default 2), -BackendSampling adds -bs; disk cache forced off
 
   Review-enforced structure:
     * NO passthrough: only the named, allowlist-validated parameters are forwarded, and
@@ -37,6 +38,11 @@ param(
     [int]$Port,
     [string]$Bind, [int]$Ctx, [string]$Ngl, [string]$Split, [string]$OvTensor,
     [string]$Alias, [int]$Batch, [int]$Ubatch, [string]$Kv, [string]$KvV, [int]$CacheRam,
+    # MTP opt-in, forwarded verbatim to serve.ps1 (values validated via Get-Q4ValueRefusal):
+    # -SpecType draft-mtp adds --spec-draft-n-max <-SpecNMax, serve default 2> and forces
+    # the disk prompt cache off; -BackendSampling adds -bs. Unset = serve.ps1 default (none).
+    [ValidateSet('none','draft-mtp')][string]$SpecType, [int]$SpecNMax,
+    [switch]$BackendSampling,
     [int]$TimeoutSec = 0,            # 0 = config default (900)
     [switch]$NoVerify,
     [switch]$NoCacheDisk,            # qdc track only: skip the disk prompt cache (inert on b12973)
@@ -88,7 +94,7 @@ $forward = @()
 $badvals = @()
 $whyTo = Get-Q4ValueRefusal -Name 'Timeout' -Value $TimeoutSec
 if ($whyTo) { $badvals += $whyTo }
-foreach ($name in @('Ctx','Ngl','Split','OvTensor','Alias','Batch','Ubatch','Kv','KvV','CacheRam')) {
+foreach ($name in @('Ctx','Ngl','Split','OvTensor','Alias','Batch','Ubatch','Kv','KvV','CacheRam','SpecType','SpecNMax')) {
     if ($PSBoundParameters.ContainsKey($name)) {
         $val = $PSBoundParameters[$name]
         $why = Get-Q4ValueRefusal -Name $name -Value $val
@@ -106,6 +112,7 @@ $forward += '-Port', "$Port"
 $forward += '-Bind', $res.BindHost            # literal, resolver-canonical - never a keyword
 if ($NoVerify) { $forward += '-NoVerify' }
 if ($NoCacheDisk) { $forward += '-NoCacheDisk' }
+if ($BackendSampling) { $forward += '-BackendSampling' }
 # Belt before the spawn: no forwarded element may contain a quote, control character or
 # whitespace that could split argv (they are joined into one command line below).
 foreach ($item in $forward) {
@@ -329,7 +336,7 @@ public static int Spawn(string exe, string cmd, string cwd, string outLog, strin
     Exit-Q4Mutex $lock
 }
 
-# ---- failure cleanup: the SAME unified verified teardown stop.cmd uses --------
+# ---- failure cleanup: the unified verified teardown WITHOUT -Graceful: kill now ----
 # Re-acquires the mutex, reloads state, acts ONLY while it still identifies this launch.
 function Invoke-Q4FailureCleanup {
     $l2 = Enter-Q4Mutex -TimeoutMs 10000

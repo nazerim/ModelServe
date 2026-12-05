@@ -8,6 +8,8 @@ rem
 rem   C:\ModelServe\qwen4\win\start.cmd -DryRun     (all gates, resolved command, starts nothing)
 rem   C:\ModelServe\qwen4\win\start.cmd             (boot 127.0.0.1:8001, ctx 32768, 1 slot)
 rem   C:\ModelServe\qwen4\win\start.cmd -SkipGpuCheck   (knowingly skip the 512 MiB floor)
+rem   C:\ModelServe\qwen4\win\start.cmd -SpecType draft-mtp [-SpecNMax 1..8] [-BackendSampling]
+rem       (MTP opt-in: --spec-type draft-mtp + --spec-draft-n-max, -bs; disk cache forced off)
 setlocal
 cd /d C:\
 powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%~dp0start.ps1" %*

@@ -1,0 +1,307 @@
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index f19ed6203..f4620c830 100644
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -1,4 +1,5 @@
+ #include "common.cuh"
++#include "cpy.cuh" // TEMPORARY oracle/debug: ggml_backend_buft_is_cuda_kv_stream
+ #include "fattn-common.cuh"
+ #include "fattn-mma-f16.cuh"
+ #include "fattn-tile.cuh"
+@@ -214,6 +215,35 @@ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_
+ 
+     const int32_t n_kv_max = ggml_get_op_params_i32(dst, 4);
+ 
++    // TEMPORARY oracle/debug switch (remove together with the test_flash_attn_ext_sparse_oracle cases):
++    //   GGML_CUDA_FA_SPARSE=0 -> never take the sparse path;
++    //   GGML_CUDA_FA_SPARSE=1 -> take it wherever the correctness gates hold and n_kv >= 4096, bypassing the
++    //     2*n_gather performance heuristic below.
++    // Log the K buffer type and whether it is the streamed-KV type once (a planning-time K may be a view into
++    //   the streamed buffer, resolve through view_src like ggml_cuda_cpy does).
++    static const int fa_sparse_switch = []() {
++        const char * env = getenv("GGML_CUDA_FA_SPARSE");
++        return env == nullptr ? -1 : strcmp(env, "0") == 0 ? 0 : 1;
++    }();
++    if (fa_sparse_switch >= 0) {
++        static bool fa_sparse_logged = false;
++        if (!fa_sparse_logged) {
++            fa_sparse_logged = true;
++            const ggml_backend_buffer_t buf_K = K->view_src ? K->view_src->buffer : K->buffer;
++            const ggml_backend_buffer_type_t buft = buf_K != nullptr ? ggml_backend_buffer_get_type(buf_K) : nullptr;
++            fprintf(stderr, "[fattn] GGML_CUDA_FA_SPARSE=%d: K buft=%s cuda_kv_stream=%d\n", fa_sparse_switch,
++                    buft != nullptr ? ggml_backend_buft_name(buft) : "<none>",
++                    (int) (buft != nullptr && ggml_backend_buft_is_cuda_kv_stream(buft)));
++            fflush(stderr);
++        }
++        if (fa_sparse_switch == 0) {
++            return false;
++        }
++        return ((GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc)) || amd_mfma_available(cc)) && dst->src[5] == nullptr &&
++            mask != nullptr && n_kv_max > 0 && max_bias == 0.0f && logit_softcap == 0.0f &&
++            mask->ne[0] == K->ne[1] && mask->ne[1] >= Q->ne[1] && mask->ne[2] == 1 && K->ne[1] >= 4096;
++    }
++
+     // the dense kernel handles up to 64/ncols2 queries per K/V pass, the single-query gather has to beat that
+     const int64_t n_gather = (ncols1 == 1 ? std::min<int64_t>(Q->ne[1], 64/ncols2) : ncols1) * (int64_t) n_kv_max;
+ 
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index ee481f5f3..6a114c0bc 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -10612,6 +10612,230 @@ struct test_flash_attn_ext_mask_bcast : public test_flash_attn_ext {
+     }
+ };
+ 
++// TEMPORARY exact oracle for the CUDA FlashAttention sparse (n_kv_max) path. The regular FA checks compare against the
++//   dense CPU reference with an NMSE tolerance that hides single-cell errors. These cases check the values the kernel
++//   must produce, from fattn-mma-f16.cuh / fattn-common.cuh:
++//     n_sel == 1 (n_kv_max = 1): every query row has exactly one finite mask cell, the rest are -INF, so exactly one
++//       P element is nonzero per query: s = q.k*scale + bias, KQ_max_new = s + FATTN_KQ_MAX_OFFSET (3*0.6931f), and
++//       P = expf(s - KQ_max_new) = expf(-2.0793f) = 0.1250177f (identical for every query / GPU / dense-vs-sparse -
++//       the same code path). KQ_rowsum accumulates that f32 value, but the P tile entering the PV mma is rounded to
++//       half2 (get_half2) -> 0.125, and VKQ_C accumulates in half2 too; 0.125*V is exact in f16 (power of two), the
++//       zero terms and the 0/1 max-rescale are exact, so the kernel returns V*(0.125/0.1250177) = V*(1 - 1.42e-4).
++//       A wrong, extra or dropped index instead moves elements by a full cell distance (~O(0.5) per dim, max over 256
++//       dims O(1)). Threshold: 1.5e-3 absolute, i.e. the f16 P-quantization worst case 2^-11*|V| (4.4e-4 for |V|<=0.9)
++//       with headroom, still >300x below the median per-cell error and ~1e-70 chance of a wrong cell passing 256 dims.
++//       Measured: the first run showed exactly 1.264e-4 = 1.42e-4 * max|V| (~0.894).
++//     n_sel == 2051 (n_kv_max = 2051): K is zeroed and every selected mask cell has bias 0, so all weights are equal
++//       (p = expf(-2.0793f), rowsum = 2051*p). The V rows inside the shared selection are the exact constant v_const,
++//       outside are far (+/-512..1024). The dense-equivalent exact answer is v_const for every element. With the half2
++//       VKQ accumulator (acc peaks at v_const*rowsum and must stay below the f16 max 65504 -> v_const = 1, NOT 128)
++//       the drift bound is ~sqrt(128 tiles)*ulp(acc)/2/rowsum ~ 1e-3, worst-case sum drift ~1.6e-2. A row leaking in
++//       or out of the compaction union, a -INF cell counted as visible, or a wrong index list moves the output by
++//       >= far/n_sel = 0.25. Threshold: 5e-2 (3x above the drift bound, 5x below the smallest leak signal).
++//   Note: with constant selected V, an off-by-one row *count* cancels between numerator and denominator and is NOT
++//   observable in any constant-V construction; this mode catches union / mask / index-list errors.
++//   Qwen4 shape: head dim 256, 12 query heads / 2 KV heads (GQA 6), f16 K/V, f16 mask, no sinks/ALiBi/softcap. Selected
++//   rows sit on the compaction workgroup boundaries (the mask scan covers 256 threads x 8 values = 2048 columns per
++//   pass), on the KV tile edges (6143/6144, 8191/8192, 16383/16384), and at kv-2/kv-1; the one-hot rows of the batched
++//   cases sit on the query-tile edges (q = 7|8, 15|16, 63|64) of the <8,8> wide-gather variant, the decode cases on the
++//   <1,8> variant that splits K/V across warps. K and V are plain (not cache-view) tensors: the oracle tests index
++//   arithmetic, not cache strides. Run with the temporary GGML_CUDA_FA_SPARSE switch in ggml-cuda/fattn.cu:
++//   =1 forces the sparse path for these shapes, =0 forces dense (both take the same mma code path and must pass).
++struct test_flash_attn_ext_sparse_oracle : public test_flash_attn_ext {
++    const int64_t n_sel;       // finite mask cells per query (1 or 2051)
++    const int64_t sel0;        // single selected row for nb == 1 (-1 = kv-1, -2 = use the boundary list)
++    const float   v_const;     // selected V rows' constant value in the multi-cell mode
++    const int64_t n_q_total;   // nb*nr23[1]
++
++    std::vector<int32_t> sel_rows;  // n_sel == 1: one distinct row per (sequence, query)
++    std::vector<int32_t> sel_set;   // n_sel > 1: sorted rows selected by every query
++    std::vector<float>   expected;  // oracle answer, out layout [hsv, nb, nh*nr23[0], nr23[1]]
++    bool                 ready = false;
++
++    test_flash_attn_ext_sparse_oracle(int64_t kv, int64_t nb, int64_t n_sel, int64_t n_seq = 1, int64_t sel0 = -2)
++        : test_flash_attn_ext(256, 256, 2, { 6, n_seq }, kv, nb, true, false, 0.0f, 0.0f, GGML_PREC_F32,
++                              GGML_TYPE_F16, GGML_TYPE_F16, { 0, 1, 2, 3 }, false, false, n_sel),
++          n_sel(n_sel), sel0(sel0), v_const(n_sel == 1 ? 0.0f : 1.0f), n_q_total(nb*n_seq) {
++        GGML_ASSERT(n_sel == 1 || (n_sel <= kv && n_q_total <= kv));
++        GGML_ASSERT(sel0 < kv);
++    }
++
++    std::string vars() override {
++        return "sparse_oracle,n_sel=" + std::to_string(n_sel) + "," + test_flash_attn_ext::vars();
++    }
++
++    double max_err() override {
++        return n_sel == 1 ? 1.5e-3 : 5e-2; // justified in the struct comment, >> below any one-cell error
++    }
++
++    double max_err(ggml_backend_t backend) override {
++        GGML_UNUSED(backend);
++        return max_err();
++    }
++
++    mutable int n_oracle_cmp = 0; // must stay 1: the shared eval callback also forwards matched sentinel nodes to err()
++
++    double err(const float * a, const float * b, size_t n) override {
++        if (n != expected.size()) {
++            return nmse(a, b, n); // not the oracle node (sentinels are op GGML_OP_NONE but reach this callback after the memcmp)
++        }
++        if (n_oracle_cmp++ > 0) {
++            fprintf(stderr, "\n[sparse_oracle] WARNING: %d oracle-sized comparisons in one test case, the oracle is not single-valued\n", n_oracle_cmp);
++        }
++        double mae = 0.0; // the exact oracle: the dense CPU reference b is deliberately not the measurement target
++        for (size_t i = 0; i < n; ++i) {
++            mae = std::max(mae, std::fabs((double) a[i] - (double) expected[i]));
++        }
++        return mae;
++    }
++
++    int64_t grad_nmax() override {
++        return 0; // finite-difference gradients are meaningless against an exact oracle
++    }
++
++    static bool in_sel(const std::vector<int32_t> & sel, int32_t n) {
++        return std::binary_search(sel.begin(), sel.end(), n);
++    }
++
++    // deterministic V row content, identical for both KV heads so that the GQA head mapping cannot skew the oracle:
++    //   random f16 values (well-separated rows) in the one-hot mode, v_const inside sel_set / far outside in the
++    //   multi-cell mode
++    void v_row(int64_t s, int64_t n, std::vector<float> & row) const {
++        std::mt19937 gen(uint32_t((s + 1)*0x9E3779B9u) ^ uint32_t((n + 1)*0x85EBCA6Bu) ^ 0x5A17u);
++        if (n_sel == 1) {
++            std::uniform_real_distribution<float> dist(-0.9f, 0.9f);
++            for (int64_t d = 0; d < hsv; ++d) {
++                row[d] = dist(gen);
++            }
++        } else if (in_sel(sel_set, (int32_t) n)) {
++            std::fill(row.begin(), row.end(), v_const);
++        } else {
++            const float far = ((n & 1) ? -1.0f : 1.0f) * float(512 + gen() % 512);
++            std::fill(row.begin(), row.end(), far);
++        }
++    }
++
++    void gen_data() {
++        GGML_ASSERT(!ready);
++
++        // rows on the compaction (2048 columns per scan pass) and KV tile (FATTN_KQ_STRIDE = 256 rows -> 512-wide
++        //   split/tile edges at 6143/6144, 8191/8192, 16383/16384) boundaries, plus the cache edges 0/kv-2/kv-1
++        std::vector<int32_t> bounds;
++        for (int64_t b : std::initializer_list<int64_t>{ 0, 1, 2, 2047, 2048, 2049, 2050, 2051, 2052, 2053, 5003, 6143, 6144, 8191, 8192, 16383, 16384, kv - 2, kv - 1 }) {
++            if (b >= 0 && b < kv && std::find(bounds.begin(), bounds.end(), (int32_t) b) == bounds.end()) {
++                bounds.push_back((int32_t) b);
++            }
++        }
++
++        std::vector<int32_t> pool;
++        for (int64_t i = 0; i < kv; ++i) {
++            if (std::find(bounds.begin(), bounds.end(), (int32_t) i) == bounds.end()) {
++                pool.push_back((int32_t) i);
++            }
++        }
++        std::mt19937 gen(0xFA770001u);
++        std::shuffle(pool.begin(), pool.end(), gen);
++
++        const int64_t n_head_q = nh*nr23[0];
++
++        if (n_sel == 1) {
++            sel_rows.assign(n_q_total, -1);
++
++            if (nb == 1 && nr23[1] == 1 && sel0 != -2) {
++                sel_rows[0] = sel0 == -1 ? (int32_t) (kv - 1) : (int32_t) sel0;
++                GGML_ASSERT(sel_rows[0] >= 0 && sel_rows[0] < kv);
++            } else {
++                // boundary rows on the edges of the <8,8> query tiles (7|8, 15|16, 63|64) and at the partial tail
++                size_t next_bound = 0;
++                for (int64_t q : std::initializer_list<int64_t>{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 15, 16, 63, 64, nb - 1 }) {
++                    if (q < nb && next_bound < bounds.size() && sel_rows[q] == -1) {
++                        sel_rows[q] = bounds[next_bound++];
++                    }
++                }
++            }
++            size_t next_pool = 0;
++            for (int64_t s = 0; s < nr23[1]; ++s) {
++                for (int64_t q = 0; q < nb; ++q) {
++                    if (sel_rows[s*nb + q] == -1) {
++                        sel_rows[s*nb + q] = pool[next_pool++];
++                    }
++                }
++            }
++
++            // expected output = the selected V row (bit-exact through f16 -> f32); V is head-independent
++            expected.assign((size_t) hsv*nb*n_head_q*nr23[1], 0.0f);
++            std::vector<float> row(hsv);
++            for (int64_t s = 0; s < nr23[1]; ++s) {
++                for (int64_t h = 0; h < n_head_q; ++h) {
++                    for (int64_t q = 0; q < nb; ++q) {
++                        v_row(s, sel_rows[s*nb + q], row);
++                        for (int64_t d = 0; d < hsv; ++d) {
++                            expected[d + hsv*(h + n_head_q*(q + nb*s))] = ggml_fp16_to_fp32(ggml_fp32_to_fp16(row[d]));
++                        }
++                    }
++                }
++            }
++        } else {
++            sel_set.assign(bounds.begin(), bounds.end());
++            for (size_t i = 0; (int64_t) sel_set.size() < n_sel && i < pool.size(); ++i) {
++                sel_set.push_back(pool[i]);
++            }
++            GGML_ASSERT((int64_t) sel_set.size() == n_sel);
++            std::sort(sel_set.begin(), sel_set.end());
++
++            expected.assign((size_t) hsv*nb*n_head_q*nr23[1], v_const);
++        }
++
++        ready = true;
++    }
++
++    void initialize_tensors(ggml_context * ctx) override {
++        if (!ready) {
++            gen_data();
++        }
++
++        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
++            if (strcmp(t->name, "v") == 0) {
++                GGML_ASSERT(t->type == GGML_TYPE_F16 && ggml_nrows(t) == (uint64_t) kv*nh*nr23[1]);
++                std::vector<float> row(hsv);
++                std::vector<ggml_fp16_t> data((size_t) ggml_nelements(t));
++                for (int64_t s = 0; s < nr23[1]; ++s) {
++                    for (int64_t h = 0; h < nh; ++h) {
++                        for (int64_t n = 0; n < kv; ++n) {
++                            v_row(s, n, row);
++                            ggml_fp32_to_fp16_row(row.data(), &data[((s*nh + h)*kv + n)*hsv], hsv);
++                        }
++                    }
++                }
++                ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
++            } else if (strcmp(t->name, "m") == 0) {
++                GGML_ASSERT(t->type == GGML_TYPE_F16 && t->ne[0] == kv && t->ne[2] == 1);
++                std::vector<float> mrow(kv, -INFINITY);
++                std::vector<ggml_fp16_t> data((size_t) ggml_nelements(t));
++                for (int64_t s = 0; s < nr23[1]; ++s) {
++                    for (int64_t q = 0; q < nb; ++q) {
++                        std::fill(mrow.begin(), mrow.end(), -INFINITY);
++                        if (n_sel == 1) {
++                            const int32_t r = sel_rows[s*nb + q];
++                            mrow[r] = -0.03125f*(1.0f + float((r + q) % 7));
++                        } else {
++                            for (size_t i = 0; i < sel_set.size(); ++i) {
++                                mrow[sel_set[i]] = 0.0f; // identical weights together with K == 0; -INF stays for all other cells
++                            }
++                        }
++                        ggml_fp32_to_fp16_row(mrow.data(), &data[(s*nb + q)*kv], kv);
++                    }
++                }
++                ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
++            } else if (strcmp(t->name, "k") == 0 && n_sel > 1) {
++                init_tensor_uniform(t, 0.0f, 0.0f); // uniform softmax weights: leak signal = far/n_sel, above the f16 walk noise
++            } else {
++                init_tensor_uniform(t);
++            }
++        }
++    }
++};
++
+ // GGML_OP_FLASH_ATTN_EXT with kv_rows: each q slice attends to its own list of K/V cache rows
+ struct test_flash_attn_ext_kv_rows : public test_case {
+     const int64_t hs;
+@@ -15445,6 +15669,25 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, 8192, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
+     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 1, {12, 2}, 8192, 67, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
+ 
++    // TEMPORARY exact oracle for the CUDA sparse FA path (GGML_CUDA_FA_SPARSE switch in ggml-cuda/fattn.cu).
++    //   One-hot n_kv_max = 1 across KV depths and query counts (<1,8> decode / <8,8> prefill gather variants);
++    //   selected rows sit on the compaction workgroup, KV tile and query tile boundaries. 512 x 65536 is omitted,
++    //   the dense CPU reference of that shape would dominate the runtime.
++    test_cases.emplace_back(new test_flash_attn_ext_sparse_oracle(32768,   1, 1, 1,    0));
++    test_cases.emplace_back(new test_flash_attn_ext_sparse_oracle(33280,   1, 1, 1, 2048));
++    test_cases.emplace_back(new test_flash_attn_ext_sparse_oracle(65536,   1, 1, 1,   -1));
++    test_cases.emplace_back(new test_flash_attn_ext_sparse_oracle(32768,   8, 1));
++    test_cases.emplace_back(new test_flash_attn_ext_sparse_oracle(32768, 512, 1));
++    test_cases.emplace_back(new test_flash_attn_ext_sparse_oracle(33280,   8, 1));
++    test_cases.emplace_back(new test_flash_attn_ext_sparse_oracle(33280, 512, 1));
++    test_cases.emplace_back(new test_flash_attn_ext_sparse_oracle(65536,   8, 1));
++    // n_kv_max = 2051, every query selecting the same 2051-row constant-V set (the list fills n_kv_max exactly in the
++    //   <1,8> decode case; the shared set keeps the dense-equivalent answer exact under the per-tile union gather)
++    test_cases.emplace_back(new test_flash_attn_ext_sparse_oracle(32768,   1, 2051));
++    test_cases.emplace_back(new test_flash_attn_ext_sparse_oracle(32768,   8, 2051, 2));
++    test_cases.emplace_back(new test_flash_attn_ext_sparse_oracle(32768, 512, 2051, 2));
++    test_cases.emplace_back(new test_flash_attn_ext_sparse_oracle(33280,   8, 2051, 2));
++
+     // sparse mask + quantized cache
+     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, { 8, 1}, 4096,  1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false, 512));
+     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, { 8, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false, 512));

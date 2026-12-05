@@ -15,7 +15,9 @@
     * loopback bind by default; exposing further needs QWEN4_API_KEY and is a deliberate
       decision (README). LLAMA_API_KEY (the PRODUCTION variable) is stripped from the child
       environment unless this tree's own key supplies it. The key never reaches argv.
-    * no disk prompt cache flags on the pinned b12973 track; MTP off (--spec-type none);
+    * no disk prompt cache flags on the pinned b12973 track; MTP off by default
+      (--spec-type none; -SpecType draft-mtp opts in and FORCES the disk cache off -
+      restore-with-MTP is untested);
       lazy mmap (--load-mode mmap); -np 1. Each is asserted against the FINAL argv before
       exec. QWEN4_BIN=qdc opts into the fork build's --cache-disk tier (ON by default,
       per-configuration dir under <root>\cache; -NoCacheDisk disables it) - README.md.
@@ -43,6 +45,15 @@ param(
     [string]$Kv        = '',       # '' = build default (f16); q8_0 is a LATER tuning step
     [string]$KvV       = '',
     [int]$CacheRam     = -1,       # -1 = config default; 0 = send explicit disable; N = MiB
+    # MTP (flag names verified in qwen4-build src/common/arg.cpp: --spec-type draft-mtp,
+    # --spec-draft-n-max N, -bs/--backend-sampling). none = today's exact argv. draft-mtp
+    # sends --spec-type draft-mtp + --spec-draft-n-max $SpecNMax (no other draft passthrough
+    # exists - the forbidden-flag assertion below keeps it that way) and forces the disk
+    # prompt cache OFF (its restore path is untested with a draft). -BackendSampling adds
+    # -bs (independent of the spec type).
+    [ValidateSet('none','draft-mtp')][string]$SpecType = 'none',
+    [ValidateRange(1,8)][int]$SpecNMax = 2,       # used only when -SpecType draft-mtp
+    [switch]$BackendSampling,
     # qdc track only: skip the fork's disk prompt cache (--cache-disk flags). Inert on b12973,
     # which never sends cache-disk flags at all.
     [switch]$NoCacheDisk,
@@ -71,12 +82,20 @@ if (-not $KvV)    { $KvV = $Kv }
 $Exe = $script:Q4Exe                      # per QWEN4_BIN track (default: the canonical b12973 path)
 # Disk prompt cache: qdc track only, ON by default (-NoCacheDisk opts out). b12973 sends none.
 $CacheDisk = ($script:Q4BinKind -eq 'qdc') -and (-not $NoCacheDisk)
+if ($SpecType -ne 'none' -and $CacheDisk) {
+    # restoring a disk cache alongside an MTP draft is UNTESTED (mtp-test.ps1 ran without
+    # the fork's disk tier) - so a draft boot never sends the --cache-disk flags.
+    $CacheDisk = $false
+    Write-Host 'note: disk prompt cache FORCED OFF for -SpecType draft-mtp (cache restore with an' -ForegroundColor Yellow
+    Write-Host '  MTP draft is untested). Boot with -SpecType none to use it (README, "Initial parameters").' -ForegroundColor Yellow
+}
 
 # ---- value allowlists: refuse before anything else -------------------------
 $bad = @()
 foreach ($pair in @(@('Ctx',$Ctx), @('Port',$Port), @('Ngl',$Ngl), @('Split',$Split),
                     @('OvTensor',$OvTensor), @('Alias',$Alias), @('Batch',$Batch),
-                    @('Ubatch',$Ubatch), @('Kv',$Kv), @('KvV',$KvV), @('CacheRam',$CacheRam))) {
+                    @('Ubatch',$Ubatch), @('Kv',$Kv), @('KvV',$KvV), @('CacheRam',$CacheRam),
+                    @('SpecType',$SpecType), @('SpecNMax',$SpecNMax))) {
     $why = Get-Q4ValueRefusal -Name $pair[0] -Value $pair[1]
     if ($why) { $bad += $why }
 }
@@ -220,6 +239,10 @@ if ($CacheDisk) {
     if ($KvV -and $KvV -ne $Kv) { $KvId += '-' + $KvV }
     $BuId    = '{0}x{1}' -f $(if ($Batch) { $Batch } else { 'def' }), $(if ($Ubatch) { $Ubatch } else { 'def' })
     $pinIn   = "$OvTensor|$env:LLAMA_ARG_N_CPU_MOE|$env:LLAMA_ARG_KV_OFFLOAD|$env:LLAMA_ARG_MOE_CACHE_MIB"
+    # spec config joins the pin ONLY when non-default: with -SpecType none the hash (and so
+    # the whole argv) stays byte-identical to the golden contract. Today a draft already
+    # forces $CacheDisk off, so this is the guard for whoever re-enables it (untested path).
+    if ($SpecType -ne 'none') { $pinIn += "|spec-$SpecType-n$SpecNMax$(if ($BackendSampling) { '-bs' } else { '' })" }
     $pinHex  = [BitConverter]::ToString([System.Security.Cryptography.SHA256]::Create().ComputeHash(
                    [System.Text.Encoding]::UTF8.GetBytes($pinIn))) -replace '-', ''
     $CacheId = 'q4-ctx{0}-{1}-{2}-{3}-pin{4}' -f $Ctx, $SplitId, $BuId, $KvId, $pinHex.Substring(0, 8).ToLowerInvariant()
@@ -234,7 +257,13 @@ $A = @(
     '-c', "$Ctx"
     '-np', '1'                                   # one slot, always
     '--load-mode', 'mmap'                        # lazy mmap, always (b12973 spelling)
-    '--spec-type', 'none'                        # MTP off, always
+    '--spec-type', $SpecType                     # none (default) = MTP off; draft-mtp = opt-in
+)
+# draft flags AFTER the spec-type line: with -SpecType none nothing is added, so the
+# default argv stays byte-identical to the golden contract (T37a).
+if ($SpecType -ne 'none') { $A += @('--spec-draft-n-max', "$SpecNMax") }
+if ($BackendSampling) { $A += '-bs' }            # -bs == --backend-sampling (arg.cpp)
+$A += @(
     '--host', $BindHost, '--port', "$Port"
     '--alias', $Alias
 )
@@ -254,10 +283,14 @@ $Final = @($A)      # no passthrough exists: the only argv that can be sent is t
 # (defense in depth against future edits, not against user input)
 $flat = $Final -join ' '
 if ($flat -match '--api-key|-api-key') { Write-Host 'internal error: api key must never be in argv' -ForegroundColor Red; exit 3 }
-foreach ($req in @('--spec-type none', '--load-mode mmap', '-np 1', '--port', '--host', '--alias', $ModelPath)) {
-    if ($flat.IndexOf($req, [StringComparison]::Ordinal) -lt 0) { Write-Host "internal error: '$req' missing from argv" -ForegroundColor Red; exit 3 }
+$reqArgs = @("--spec-type $SpecType", '--load-mode mmap', '-np 1', '--port', '--host', '--alias', $ModelPath)
+if ($SpecType -ne 'none') { $reqArgs += "--spec-draft-n-max $SpecNMax" }
+foreach ($reqTok in $reqArgs) {
+    if ($flat.IndexOf($reqTok, [StringComparison]::Ordinal) -lt 0) { Write-Host "internal error: '$reqTok' missing from argv" -ForegroundColor Red; exit 3 }
 }
-if ($flat -match '--cache-dir|--mmap|--no-mmap|--spec-draft') { Write-Host 'internal error: forbidden flag in argv' -ForegroundColor Red; exit 3 }
+# draft passthrough stays forbidden EXCEPT the single --spec-draft-n-max assembled above:
+# the negative lookahead keeps --spec-draft-model / --spec-draft-hf / --spec-draft-p-min dead.
+if ($flat -match '--cache-dir|--mmap|--no-mmap|--spec-draft(?!-n-max($|\s))') { Write-Host 'internal error: forbidden flag in argv' -ForegroundColor Red; exit 3 }
 if ($CacheDisk) {
     if ($flat.IndexOf($CacheDiskDir, [StringComparison]::Ordinal) -lt 0) { Write-Host 'internal error: --cache-disk dir missing from argv' -ForegroundColor Red; exit 3 }
 } elseif ($flat -match '--cache-disk') {
@@ -268,10 +301,14 @@ foreach ($tok in $Final) {
     if ($tok -match '[\r\n"]') { Write-Host 'internal error: unsafe character in assembled argv' -ForegroundColor Red; exit 3 }
 }
 
-$Record = 'Q4 P=q6k CTX={0} NP=1 NGL={1} LOAD=mmap SPEC=off CACHE_RAM={2} DISK={11} KV={3} SPLIT={4} PORT={5} BIND={6} ALIAS={7} AUTH={8} MODEL={9} BIN={10}' -f `
+# SPEC field: 'off' for the default (record stays byte-identical), else the resolved draft
+# config: draft-mtp:n<N> (+bs suffix when backend sampling is on).
+$SpecId = $(if ($SpecType -eq 'none') { 'off' } else { 'draft-mtp:n{0}' -f $SpecNMax })
+if ($BackendSampling) { $SpecId += '+bs' }
+$Record = 'Q4 P=q6k CTX={0} NP=1 NGL={1} LOAD=mmap SPEC={12} CACHE_RAM={2} DISK={11} KV={3} SPLIT={4} PORT={5} BIND={6} ALIAS={7} AUTH={8} MODEL={9} BIN={10}' -f `
     $Ctx, $Ngl, $CacheRam, $(if ($Kv) { $Kv } else { 'f16' }), $(if ($Split) { $Split -replace '[^A-Za-z0-9.,/-]','' } else { 'default' }), `
     $Port, $BindHost, $Alias, $(if ($q4key) { 'yes' } else { 'no' }), $script:Q4ModelFiles[0].File, `
-    $(if ($script:Q4BinKind -eq 'qdc') { 'qdc' } else { 'fixed' }), $(if ($CacheDisk) { 'on:' + $CacheId } else { 'off' })
+    $(if ($script:Q4BinKind -eq 'qdc') { 'qdc' } else { 'fixed' }), $(if ($CacheDisk) { 'on:' + $CacheId } else { 'off' }), $SpecId
 
 if ($DryRun) {
     Write-Host $Record
@@ -302,6 +339,8 @@ if (-not $NoVerify) {
     }
     $probeFlags = @('--load-mode', '--spec-type', '--cache-ram', '--jinja', '--alias')
     if ($CacheDisk) { $probeFlags += @('--cache-disk', '--cache-disk-max-size') }
+    if ($SpecType -ne 'none') { $probeFlags += '--spec-draft-n-max' }
+    if ($BackendSampling) { $probeFlags += '-bs' }
     foreach ($f in $probeFlags) {
         $s = Test-Q4FlagSupport -Exe $Exe -Flag $f
         if ($s -ne 'supported') {
