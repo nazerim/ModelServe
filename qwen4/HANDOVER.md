@@ -107,6 +107,15 @@ multi-turn or concurrency tests; vision untested; native Linux vs Windows compar
 ## Open questions for the user
 q8/q4 as a profile (after A1 checks)? Delete old `llama-qdc-*` copies and the `draft-stream` worktree?
 
+## Strata evaluation (2026-12-06; separate tree, details outside this repo)
+Upstream Strata (Windows, Qwen4 UD-Q6_K, same two GPUs) was evaluated against this fork: at 1M cold prefill/decode it
+measured about 1750/69 (fp16 K/V) vs this fork's 465/36; at ~66K prefill is even. Strata also passed the same recall and
+doc-QA checks, and held the 512 MiB floor with MTP and vision. Repeatability, int8 quality and persistence under a
+two-GPU split are not settled; llama.cpp stays the daily driver until termbench baselines exist. Plan: finish A1
+(Q8/Q8 first) and deep-prefill work here in parallel. Full notes: ~/Projects/strata/HANDOVER.md (local, not in this repo).
+
 ## Resume prompt
 "Resume Qwen4 work from qwen4/HANDOVER.md: load the one-shot skill, check nothing is running, then do A1
 acceptance checks (1) and (2) and report."
+
+Update 2026-12-10: A1 passed 10/10 termbench runs at 256K but was not installed; a patched Strata build became the daily candidate. Diagnostic switches are on fork branch `qwen4-a1`.

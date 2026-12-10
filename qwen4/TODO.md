@@ -50,6 +50,7 @@ measured results.
 
 - [x] Clean stop with shutdown disk-cache save; f16 KV streaming and compact indexer to 1M, all experts on GPU.
 - [ ] A1 acceptance (selected-row decode, q8/q4): decode perplexity, VEC trace, edit/restore, long run, install.
+  2026-12-06: A1 is the chosen path for fork speed. Rebuilt at qwen4-a1 03a7db60b; boot gates PASS at 256K (decode 78 t/s at 229K, 5x identical, floor ok); n=1 termbench screen running; forced-decode NLL tool in ~/Projects/strata/win/quality/forced_nll. Details: ~/Projects/strata/HANDOVER.md (A1 section).
 - [ ] 896K profile: restore >= 512 MiB on the 5070 Ti.
 - [ ] Quantized K/V streaming (A2); MTP verify cost under streaming.
 - [ ] Repeat-run, multi-turn and stability checks before making a long profile default.
